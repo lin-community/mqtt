@@ -1,0 +1,504 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+
+struct MockBrokerConfig {
+	requireUser: String
+	requirePass: String
+	sessionPresent: Bool
+}
+
+def MockBrokerConfig {
+	fun Open() -> MockBrokerConfig {
+		MockBrokerConfig{ requireUser: ""; requirePass: ""; sessionPresent: false }
+	}
+}
+
+fun SendPacketOnConn(conn: net.TcpStream, pkt: Packet, proto: ProtocolVersion) -> Bool {
+	let wire = match EncodePacket(pkt, proto) {
+		.Ok(b) => b
+		.Err(_) => return false
+	}
+	let s = BytesToString(wire)
+	match conn.Send(s) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
+	defer {
+		conn.Close()
+	}
+	var dec = Decoder.New(.V311)
+	var proto = ProtocolVersion.V311
+	var connected = false
+	let subs: Map[String, U8] = [:]
+	var nextServerPktId: I64 = 100
+
+	for true {
+		let chunk = match conn.Recv(4096) {
+			.Ok(s) => s
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 { break }
+		dec.FeedString(chunk)
+
+		for true {
+			let pkt = match dec.DecodeNext() {
+				.Ok(.Some(p)) => p
+				.Ok(.None) => break
+				.Err(_) => return
+			}
+
+			match pkt {
+				.Connect(c) => {
+					proto = c.protocol
+					dec.SetProtocol(proto)
+					var code: U8 = 0 as U8
+					if cfg.requireUser.Len() > 0 {
+						let gotUser = c.username ?? ""
+						let gotPass = BytesToString(c.password ?? [])
+						if gotUser != cfg.requireUser || gotPass != cfg.requirePass {
+							code = if proto.IsV5() { 0x86 as U8 } else { 0x04 as U8 }
+						}
+					}
+					let ackProps: List[Property] = if proto.IsV5() && code == 0 as U8 { [Property.User("broker", "lin-mock")] } else { [] }
+					_ = SendPacketOnConn(conn, .ConnAck(ConnAckPacket{
+						sessionPresent: cfg.sessionPresent
+						returnCode: code
+						properties: ackProps
+					}), proto)
+					if code != 0 as U8 { return }
+					connected = true
+				}
+				.Publish(p) => {
+					if !connected { return }
+					match p.qos {
+						.AtLeastOnce => {
+							if !SendPacketOnConn(conn, .PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }), proto) {
+								return
+							}
+						}
+						.AtMostOnce => {}
+					}
+					// Loopback delivery if this client is subscribed to the exact topic.
+					if let .Some(grantedQos) = subs.Get(p.topic) {
+						let delivQos = if grantedQos == 1 as U8 && p.qos.ToU8() == 1 as U8 { QoS.AtLeastOnce } else { QoS.AtMostOnce }
+						let delivId: U16 = match delivQos {
+							.AtMostOnce => 0 as U16
+							.AtLeastOnce => {
+								let id = nextServerPktId as U16
+								nextServerPktId += 1
+								id
+							}
+						}
+						if !SendPacketOnConn(conn, .Publish(PublishPacket{
+							dup: false
+							qos: delivQos
+							retain: p.retain
+							topic: p.topic
+							packetId: delivId
+							payload: p.payload
+							properties: p.properties
+						}), proto) {
+							return
+						}
+					}
+				}
+				.PubAck(_) => {
+					// Client acknowledged our QoS 1 delivery.
+				}
+				.Subscribe(s) => {
+					if !connected { return }
+					let codes: List[U8] = []
+					var i = 0
+					for i < s.topics.Len() {
+						let tf = s.topics[i]
+						let q = tf.qos.ToU8()
+						subs.Set(tf.filter, q)
+						codes.Push(q)
+						i += 1
+					}
+					if !SendPacketOnConn(conn, .SubAck(SubAckPacket{ packetId: s.packetId; returnCodes: codes; properties: [] }), proto) {
+						return
+					}
+				}
+				.Unsubscribe(u) => {
+					if !connected { return }
+					let codes: List[U8] = []
+					var i = 0
+					for i < u.topics.Len() {
+						_ = subs.Delete(u.topics[i])
+						codes.Push(0 as U8)
+						i += 1
+					}
+					if !SendPacketOnConn(conn, .UnsubAck(UnsubAckPacket{ packetId: u.packetId; reasonCodes: codes; properties: [] }), proto) {
+						return
+					}
+				}
+				.PingReq => {
+					if !connected { return }
+					if !SendPacketOnConn(conn, .PingResp, proto) { return }
+				}
+				.Disconnect(_) => {
+					return
+				}
+				_ => {}
+			}
+		}
+	}
+}
+
+@Test
+fun TestClientV311EndToEnd(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockBroker(var c, MockBrokerConfig.Open())
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port, "e2e-v311") {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		client.Close()
+	}
+	client.SetReadTimeoutMs(3000)
+	client.SetWriteTimeoutMs(3000)
+
+	// Verify CONNACK captured.
+	match client.ConnAck() {
+		.Some(ca) => {
+			t.Equal(ca.returnCode as I64, 0)
+			t.Assert(!ca.sessionPresent)
+		}
+		.None => t.Error("expected ConnAck metadata")
+	}
+
+	// PINGREQ / PINGRESP
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("ping failed: " + e.ToString())
+	}
+
+	// SUBSCRIBE QoS 0 & QoS 1
+	let granted0 = client.Subscribe("chat/qos0", .AtMostOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted0 as I64, 0)
+	let granted1 = client.Subscribe("chat/qos1", .AtLeastOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted1 as I64, 1)
+
+	// PUBLISH QoS 0 -> delivered back to subscriber
+	match client.PublishString("chat/qos0", "hello qos0", .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("publish qos0 failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "chat/qos0")
+			t.Equal(msg.PayloadString(), "hello qos0")
+			t.Equal(msg.qos.ToU8() as I64, 0)
+		}
+		.Err(e) => t.Error("receive qos0 failed: " + e.ToString())
+	}
+
+	// PUBLISH QoS 1 -> PUBACK received + delivered back as QoS 1 + client auto-PUBACKs
+	match client.PublishString("chat/qos1", "hello qos1", .AtLeastOnce, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("publish qos1 failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "chat/qos1")
+			t.Equal(msg.PayloadString(), "hello qos1")
+			t.Equal(msg.qos.ToU8() as I64, 1)
+			t.Assert(msg.retain)
+			t.Assert(msg.packetId as I64 > 0)
+		}
+		.Err(e) => t.Error("receive qos1 failed: " + e.ToString())
+	}
+
+	// UNSUBSCRIBE + verify subsequent publish does not echo back (followed by PING)
+	match client.Unsubscribe("chat/qos0") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("unsubscribe failed: " + e.ToString())
+	}
+	match client.PublishString("chat/qos0", "no longer subscribed", .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("publish after unsub failed: " + e.ToString())
+	}
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("second ping failed: " + e.ToString())
+	}
+
+	// DISCONNECT
+	match client.Disconnect() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("disconnect failed: " + e.ToString())
+	}
+	t.Assert(client.IsClosed())
+
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientAuthAndWillV311(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let cfg = MockBrokerConfig{
+		requireUser: "mqttuser"
+		requirePass: "mqttpass"
+		sessionPresent: true
+	}
+
+	let serverTask = spawn {
+
+		// Accept two connections: first with bad credentials, second with valid credentials.
+		var i = 0
+		for i < 2 {
+			if let .Ok(conn) = listener.Accept() {
+				var c = conn
+				ServeMockBroker(var c, cfg)
+			}
+			i += 1
+		}
+		true
+	}
+
+	// 1. Bad credentials -> ConnectionRefused
+	var badOpts = Options.Default()
+	badOpts.host = "127.0.0.1"
+	badOpts.port = port
+	badOpts.clientId = "bad-auth"
+	badOpts.SetAuth("mqttuser", "wrong")
+	badOpts.readTimeoutMs = 3000
+	match Client.ConnectWithOptions(badOpts) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Error("expected auth rejection")
+		}
+		.Err(e) => {
+			t.Assert(match e.kind {
+				.ConnectionRefused => true
+				_ => false
+			})
+			t.Equal(e.code as I64, 4)
+		}
+	}
+
+	// 2. Valid credentials + Will + CleanSession=false
+	var okOpts = Options.Default()
+	okOpts.host = "127.0.0.1"
+	okOpts.port = port
+	okOpts.clientId = "good-auth"
+	okOpts.cleanSession = false
+	okOpts.SetAuth("mqttuser", "mqttpass")
+	okOpts.will = .Some(WillMessage.FromString("status/good-auth", "dead", .AtLeastOnce, true))
+	okOpts.readTimeoutMs = 3000
+	okOpts.writeTimeoutMs = 3000
+
+	var client = match Client.ConnectWithOptions(okOpts) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("expected auth success: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		client.Close()
+	}
+	match client.ConnAck() {
+		.Some(ca) => t.Assert(ca.sessionPresent)
+		.None => t.Error("expected ConnAck")
+	}
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("ping failed: " + e.ToString())
+	}
+	match client.Disconnect() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("disconnect failed: " + e.ToString())
+	}
+
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientV5EndToEnd(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockBroker(var c, MockBrokerConfig.Open())
+		}
+		true
+	}
+
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.clientId = "e2e-v5"
+	opts.protocol = .V5
+	opts.properties = [Property.SessionExpiryInterval(120 as U32), Property.User("sdk", "lin-mqtt")]
+	opts.readTimeoutMs = 3000
+	opts.writeTimeoutMs = 3000
+
+	var client = match Client.ConnectWithOptions(opts) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("v5 connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		client.Close()
+	}
+	t.Assert(client.Protocol().IsV5())
+	match client.ConnAck() {
+		.Some(ca) => {
+			t.Equal(ca.returnCode as I64, 0)
+			t.Equal(ca.properties.Len(), 1)
+		}
+		.None => t.Error("expected v5 ConnAck")
+	}
+
+	let granted = client.Subscribe("v5/events", .AtLeastOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted as I64, 1)
+
+	match client.PublishWithProperties("v5/events", StringToBytes("payload-v5"), .AtLeastOnce, false, [Property.ContentType("application/json"), Property.User("trace", "123")]) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("v5 publish failed: " + e.ToString())
+	}
+
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "v5/events")
+			t.Equal(msg.PayloadString(), "payload-v5")
+			t.Equal(msg.properties.Len(), 2)
+		}
+		.Err(e) => t.Error("v5 receive failed: " + e.ToString())
+	}
+
+	match client.Unsubscribe("v5/events") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("v5 unsubscribe failed: " + e.ToString())
+	}
+
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("v5 ping failed: " + e.ToString())
+	}
+
+	match client.DisconnectWithReason(0x00 as U8, [Property.ReasonString("normal shutdown")]) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("v5 disconnect failed: " + e.ToString())
+	}
+
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientClosedErrors(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+
+	let serverTask = spawn {
+
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			ServeMockBroker(var c, MockBrokerConfig.Open())
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port, "close-test") {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(client.NextPacketId() as I64, 1)
+	t.Equal(client.NextPacketId() as I64, 2)
+
+	client.Close()
+	t.Assert(client.IsClosed())
+
+	match client.Ping() {
+		.Err(e) => t.Assert(match e.kind {
+			.Closed => true
+			_ => false
+		})
+		.Ok(_) => t.Error("expected Closed error after Close()")
+	}
+	match client.ReadPacket() {
+		.Err(e) => t.Assert(match e.kind {
+			.Closed => true
+			_ => false
+		})
+		.Ok(_) => t.Error("expected Closed error on ReadPacket after Close()")
+	}
+
+	_ = serverTask.Join()
+}

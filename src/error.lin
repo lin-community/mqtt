@@ -1,0 +1,91 @@
+//! Structured error types for the MQTT packet codec and TCP client.
+
+/// Classification of an MQTT codec or client error.
+pub enum ErrorKind {
+	Io
+	Protocol
+	Incomplete
+	ConnectionRefused
+	Closed
+	InvalidArgument
+	UnexpectedPacket
+}
+
+def ErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Io => "io"
+			.Protocol => "protocol"
+			.Incomplete => "incomplete"
+			.ConnectionRefused => "connection refused"
+			.Closed => "closed"
+			.InvalidArgument => "invalid argument"
+			.UnexpectedPacket => "unexpected packet"
+		}
+	}
+}
+
+/// Structured error returned by MQTT codec and client operations.
+pub struct MqttError {
+	pub kind: ErrorKind
+	pub code: U8
+	pub message: String
+}
+
+def MqttError {
+	/// Creates an `MqttError` with an explicit `kind`, `code`, and `message`.
+	pub fun New(kind: ErrorKind, code: U8, message: String) -> MqttError {
+		MqttError{ kind: kind; code: code; message: message }
+	}
+
+	/// Creates an I/O error.
+
+	pub fun Io(message: String) -> MqttError {
+		MqttError{ kind: .Io; code: 0 as U8; message: message }
+	}
+
+	/// Creates a protocol violation or malformed packet error.
+
+	pub fun Protocol(message: String) -> MqttError {
+		MqttError{ kind: .Protocol; code: 0 as U8; message: message }
+	}
+
+	/// Creates an incomplete-frame / unexpected-EOF error.
+
+	pub fun Incomplete(message: String) -> MqttError {
+		MqttError{ kind: .Incomplete; code: 0 as U8; message: message }
+	}
+
+	/// Creates a broker connection-refused error carrying the CONNACK return/reason code.
+
+	pub fun ConnectionRefused(code: U8, message: String) -> MqttError {
+		MqttError{ kind: .ConnectionRefused; code: code; message: message }
+	}
+
+	/// Creates an error indicating the client connection is closed.
+
+	pub fun Closed(message: String) -> MqttError {
+		MqttError{ kind: .Closed; code: 0 as U8; message: message }
+	}
+
+	/// Creates an invalid-argument error.
+
+	pub fun InvalidArgument(message: String) -> MqttError {
+		MqttError{ kind: .InvalidArgument; code: 0 as U8; message: message }
+	}
+
+	/// Creates an unexpected-packet error.
+
+	pub fun UnexpectedPacket(message: String) -> MqttError {
+		MqttError{ kind: .UnexpectedPacket; code: 0 as U8; message: message }
+	}
+}
+
+def MqttError: ToString {
+	/// Formats this error with its kind prefix and message.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "mqtt(" + self.kind.ToString() + ")" }
+		"mqtt(" + self.kind.ToString() + "): " + self.message
+	}
+}

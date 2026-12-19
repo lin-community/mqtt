@@ -1,0 +1,412 @@
+//! MQTT 3.1.1 and MQTT 5.0 packet types, QoS levels, and properties.
+
+/// Supported MQTT protocol versions.
+pub enum ProtocolVersion {
+	/// MQTT 3.1.1 (Protocol Level 4).
+	V311
+	/// MQTT 5.0 (Protocol Level 5).
+	V5
+}
+
+def ProtocolVersion {
+	/// Returns the wire protocol level byte (`4` for 3.1.1, `5` for 5.0).
+	pub fun Level(self) -> U8 {
+		match self {
+			.V311 => 4 as U8
+			.V5 => 5 as U8
+		}
+	}
+
+	/// Parses a wire protocol level byte into a `ProtocolVersion`.
+
+	pub fun FromLevel(level: U8) -> ?ProtocolVersion {
+		if level == 4 as U8 { return .Some(.V311) }
+		if level == 5 as U8 { return .Some(.V5) }
+		.None
+	}
+
+	/// Returns `true` if this version is MQTT 5.0.
+
+	pub fun IsV5(self) -> Bool {
+		match self {
+			.V5 => true
+			.V311 => false
+		}
+	}
+}
+
+/// MQTT Quality of Service level (QoS 0 and QoS 1).
+pub enum QoS {
+	/// QoS 0: At most once delivery.
+	AtMostOnce
+	/// QoS 1: At least once delivery (acknowledged via PUBACK).
+	AtLeastOnce
+}
+
+def QoS {
+	/// Converts this QoS level to its 2-bit integer value (`0` or `1`).
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.AtMostOnce => 0 as U8
+			.AtLeastOnce => 1 as U8
+		}
+	}
+
+	/// Parses a QoS byte (`0` or `1`). Returns `.None` for unsupported values.
+
+	pub fun FromU8(v: U8) -> ?QoS {
+		if v == 0 as U8 { return .Some(.AtMostOnce) }
+		if v == 1 as U8 { return .Some(.AtLeastOnce) }
+		.None
+	}
+}
+
+/// MQTT Control Packet type identifiers (high nibble of the fixed header byte).
+pub enum PacketType {
+	Connect
+	ConnAck
+	Publish
+	PubAck
+	Subscribe
+	SubAck
+	Unsubscribe
+	UnsubAck
+	PingReq
+	PingResp
+	Disconnect
+}
+
+def PacketType {
+	/// Returns the 4-bit control packet type code.
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.Connect => 1 as U8
+			.ConnAck => 2 as U8
+			.Publish => 3 as U8
+			.PubAck => 4 as U8
+			.Subscribe => 8 as U8
+			.SubAck => 9 as U8
+			.Unsubscribe => 10 as U8
+			.UnsubAck => 11 as U8
+			.PingReq => 12 as U8
+			.PingResp => 13 as U8
+			.Disconnect => 14 as U8
+		}
+	}
+
+	/// Parses a 4-bit control packet type code.
+
+	pub fun FromU8(v: U8) -> ?PacketType {
+		let code = v as I64
+		if code == 1 { return .Some(.Connect) }
+		if code == 2 { return .Some(.ConnAck) }
+		if code == 3 { return .Some(.Publish) }
+		if code == 4 { return .Some(.PubAck) }
+		if code == 8 { return .Some(.Subscribe) }
+		if code == 9 { return .Some(.SubAck) }
+		if code == 10 { return .Some(.Unsubscribe) }
+		if code == 11 { return .Some(.UnsubAck) }
+		if code == 12 { return .Some(.PingReq) }
+		if code == 13 { return .Some(.PingResp) }
+		if code == 14 { return .Some(.Disconnect) }
+		.None
+	}
+}
+
+// Common MQTT 5.0 property identifiers.
+pub const PROP_PAYLOAD_FORMAT_INDICATOR: U8 = 0x01
+pub const PROP_MESSAGE_EXPIRY_INTERVAL: U8 = 0x02
+pub const PROP_CONTENT_TYPE: U8 = 0x03
+pub const PROP_RESPONSE_TOPIC: U8 = 0x08
+pub const PROP_CORRELATION_DATA: U8 = 0x09
+pub const PROP_SUBSCRIPTION_IDENTIFIER: U8 = 0x0B
+pub const PROP_SESSION_EXPIRY_INTERVAL: U8 = 0x11
+pub const PROP_ASSIGNED_CLIENT_IDENTIFIER: U8 = 0x12
+pub const PROP_SERVER_KEEP_ALIVE: U8 = 0x13
+pub const PROP_AUTHENTICATION_METHOD: U8 = 0x15
+pub const PROP_AUTHENTICATION_DATA: U8 = 0x16
+pub const PROP_REQUEST_PROBLEM_INFORMATION: U8 = 0x17
+pub const PROP_WILL_DELAY_INTERVAL: U8 = 0x18
+pub const PROP_REQUEST_RESPONSE_INFORMATION: U8 = 0x19
+pub const PROP_RESPONSE_INFORMATION: U8 = 0x1A
+pub const PROP_SERVER_REFERENCE: U8 = 0x1C
+pub const PROP_REASON_STRING: U8 = 0x1F
+pub const PROP_RECEIVE_MAXIMUM: U8 = 0x21
+pub const PROP_TOPIC_ALIAS_MAXIMUM: U8 = 0x22
+pub const PROP_TOPIC_ALIAS: U8 = 0x23
+pub const PROP_MAXIMUM_QOS: U8 = 0x24
+pub const PROP_RETAIN_AVAILABLE: U8 = 0x25
+pub const PROP_USER_PROPERTY: U8 = 0x26
+pub const PROP_MAXIMUM_PACKET_SIZE: U8 = 0x27
+pub const PROP_WILDCARD_SUBSCRIPTION_AVAILABLE: U8 = 0x28
+pub const PROP_SUBSCRIPTION_IDENTIFIER_AVAILABLE: U8 = 0x29
+pub const PROP_SHARED_SUBSCRIPTION_AVAILABLE: U8 = 0x2A
+
+/// An MQTT 5.0 typed property entry.
+pub enum Property {
+	Byte(U8, U8)
+	TwoByteInt(U8, U16)
+	FourByteInt(U8, U32)
+	VarInt(U8, I64)
+	Utf8String(U8, String)
+	BinaryData(U8, List[U8])
+	StringPair(U8, String, String)
+}
+
+def Property {
+	/// Creates an MQTT 5.0 User Property (`0x26`) key-value pair.
+	pub fun User(key: String, value: String) -> Property {
+		.StringPair(PROP_USER_PROPERTY, key, value)
+	}
+
+	/// Creates an MQTT 5.0 Session Expiry Interval (`0x11`) property.
+
+	pub fun SessionExpiryInterval(seconds: U32) -> Property {
+		.FourByteInt(PROP_SESSION_EXPIRY_INTERVAL, seconds)
+	}
+
+	/// Creates an MQTT 5.0 Message Expiry Interval (`0x02`) property.
+
+	pub fun MessageExpiryInterval(seconds: U32) -> Property {
+		.FourByteInt(PROP_MESSAGE_EXPIRY_INTERVAL, seconds)
+	}
+
+	/// Creates an MQTT 5.0 Content Type (`0x03`) property.
+
+	pub fun ContentType(mime: String) -> Property {
+		.Utf8String(PROP_CONTENT_TYPE, mime)
+	}
+
+	/// Creates an MQTT 5.0 Reason String (`0x1F`) property.
+
+	pub fun ReasonString(reason: String) -> Property {
+		.Utf8String(PROP_REASON_STRING, reason)
+	}
+
+	/// Returns the MQTT 5.0 property identifier byte.
+
+	pub fun Id(self) -> U8 {
+		match self {
+			.Byte(id, _) => id
+			.TwoByteInt(id, _) => id
+			.FourByteInt(id, _) => id
+			.VarInt(id, _) => id
+			.Utf8String(id, _) => id
+			.BinaryData(id, _) => id
+			.StringPair(id, _, _) => id
+		}
+	}
+}
+
+/// Last Will and Testament message carried inside a `CONNECT` packet.
+pub struct WillMessage {
+	pub topic: String
+	pub payload: List[U8]
+	pub qos: QoS
+	pub retain: Bool
+	pub properties: List[Property]
+}
+
+def WillMessage {
+	/// Creates a `WillMessage` from a UTF-8 string payload.
+	pub fun FromString(topic: String, payload: String, qos: QoS, retain: Bool) -> WillMessage {
+		WillMessage{
+			topic: topic
+			payload: StringToBytes(payload)
+			qos: qos
+			retain: retain
+			properties: []
+		}
+	}
+}
+
+/// A topic filter subscription entry for `SUBSCRIBE`.
+pub struct TopicFilter {
+	pub filter: String
+	pub qos: QoS
+	/// Extra MQTT 5.0 subscription option bits (bits 2..5: NL, RAP, Retain Handling).
+	pub extraOptions: U8
+}
+
+def TopicFilter {
+	/// Creates a `TopicFilter` with the given filter string and QoS.
+	pub fun New(filter: String, qos: QoS) -> TopicFilter {
+		TopicFilter{ filter: filter; qos: qos; extraOptions: 0 as U8 }
+	}
+}
+
+/// MQTT `CONNECT` packet (type 1).
+pub struct ConnectPacket {
+	pub protocol: ProtocolVersion
+	pub clientId: String
+	pub cleanSession: Bool
+	pub keepAlive: U16
+	pub username: ?String
+	pub password: ?List[U8]
+	pub will: ?WillMessage
+	pub properties: List[Property]
+}
+
+def ConnectPacket {
+	/// Creates a minimal MQTT 3.1.1 `CONNECT` packet with clean session enabled.
+	pub fun New(clientId: String) -> ConnectPacket {
+		ConnectPacket{
+			protocol: .V311
+			clientId: clientId
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: []
+		}
+	}
+}
+
+/// MQTT `CONNACK` packet (type 2).
+pub struct ConnAckPacket {
+	pub sessionPresent: Bool
+	/// Connect Return Code (MQTT 3.1.1) or Connect Reason Code (MQTT 5.0). `0` means accepted.
+	pub returnCode: U8
+	pub properties: List[Property]
+}
+
+/// MQTT `PUBLISH` packet (type 3).
+pub struct PublishPacket {
+	pub dup: Bool
+	pub qos: QoS
+	pub retain: Bool
+	pub topic: String
+	/// Packet identifier (`0` for QoS 0, `1..65535` for QoS 1).
+	pub packetId: U16
+	pub payload: List[U8]
+	pub properties: List[Property]
+}
+
+def PublishPacket {
+	/// Creates a QoS 0 `PUBLISH` packet with a string payload.
+	pub fun FromString(topic: String, payload: String, qos: QoS, retain: Bool, packetId: U16) -> PublishPacket {
+		PublishPacket{
+			dup: false
+			qos: qos
+			retain: retain
+			topic: topic
+			packetId: packetId
+			payload: StringToBytes(payload)
+			properties: []
+		}
+	}
+
+	/// Returns the payload bytes decoded as a `String`.
+
+	pub fun PayloadString(self) -> String {
+		BytesToString(self.payload)
+	}
+}
+
+/// MQTT `PUBACK` packet (type 4).
+pub struct PubAckPacket {
+	pub packetId: U16
+	/// Reason code (MQTT 5.0 only; `0x00` = Success).
+	pub reasonCode: U8
+	pub properties: List[Property]
+}
+
+/// MQTT `SUBSCRIBE` packet (type 8).
+pub struct SubscribePacket {
+	pub packetId: U16
+	pub topics: List[TopicFilter]
+	pub properties: List[Property]
+}
+
+/// MQTT `SUBACK` packet (type 9).
+pub struct SubAckPacket {
+	pub packetId: U16
+	pub returnCodes: List[U8]
+	pub properties: List[Property]
+}
+
+/// MQTT `UNSUBSCRIBE` packet (type 10).
+pub struct UnsubscribePacket {
+	pub packetId: U16
+	pub topics: List[String]
+	pub properties: List[Property]
+}
+
+/// MQTT `UNSUBACK` packet (type 11).
+pub struct UnsubAckPacket {
+	pub packetId: U16
+	/// Reason codes (MQTT 5.0 only; empty in MQTT 3.1.1).
+	pub reasonCodes: List[U8]
+	pub properties: List[Property]
+}
+
+/// MQTT `DISCONNECT` packet (type 14).
+pub struct DisconnectPacket {
+	/// Reason code (MQTT 5.0 only; `0x00` = Normal disconnection).
+	pub reasonCode: U8
+	pub properties: List[Property]
+}
+
+def DisconnectPacket {
+	/// Creates a normal `DISCONNECT` packet (`reasonCode = 0x00`, no properties).
+	pub fun Normal() -> DisconnectPacket {
+		DisconnectPacket{ reasonCode: 0 as U8; properties: [] }
+	}
+}
+
+/// Tagged union of all supported MQTT control packets.
+pub enum Packet {
+	Connect(ConnectPacket)
+	ConnAck(ConnAckPacket)
+	Publish(PublishPacket)
+	PubAck(PubAckPacket)
+	Subscribe(SubscribePacket)
+	SubAck(SubAckPacket)
+	Unsubscribe(UnsubscribePacket)
+	UnsubAck(UnsubAckPacket)
+	PingReq
+	PingResp
+	Disconnect(DisconnectPacket)
+}
+
+def Packet {
+	/// Returns the `PacketType` corresponding to this packet variant.
+	pub fun Kind(self) -> PacketType {
+		match self {
+			.Connect(_) => .Connect
+			.ConnAck(_) => .ConnAck
+			.Publish(_) => .Publish
+			.PubAck(_) => .PubAck
+			.Subscribe(_) => .Subscribe
+			.SubAck(_) => .SubAck
+			.Unsubscribe(_) => .Unsubscribe
+			.UnsubAck(_) => .UnsubAck
+			.PingReq => .PingReq
+			.PingResp => .PingResp
+			.Disconnect(_) => .Disconnect
+		}
+	}
+}
+
+/// Converts a `String` into a `List[U8]` of its raw bytes.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `List[U8]` into a raw byte `String`.
+pub fun BytesToString(data: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < data.Len() {
+		sb.AppendByte(data[i])
+		i += 1
+	}
+	sb.Build()
+}

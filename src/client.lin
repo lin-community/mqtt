@@ -1,0 +1,455 @@
+//! Pure-Lin MQTT 3.1.1 and MQTT 5.0 TCP client built on `std.net`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+pub struct Options {
+	pub host: String
+	pub port: I64
+	pub clientId: String
+	pub protocol: ProtocolVersion
+	pub cleanSession: Bool
+	pub keepAlive: U16
+	pub username: ?String
+	pub password: ?List[U8]
+	pub will: ?WillMessage
+	pub properties: List[Property]
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+}
+
+def Options {
+	/// Connection options for `Client.ConnectWithOptions`.
+
+	/// Returns default MQTT 3.1.1 connection options (`127.0.0.1:1883`, clean session, 60s keep-alive).
+	pub fun Default() -> Options {
+		Options{
+			host: "127.0.0.1"
+			port: 1883
+			clientId: ""
+			protocol: .V311
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: []
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+		}
+	}
+
+	/// Sets UTF-8 username and password credentials on this options struct.
+
+	pub fun SetAuth(var self, username: String, password: String) {
+		self.username = .Some(username)
+		self.password = .Some(StringToBytes(password))
+	}
+}
+
+pub struct Client {
+	stream: net.TcpStream
+	decoder: Decoder
+	protocol: ProtocolVersion
+	nextPacketId: U16
+	closed: Bool
+	connAck: ?ConnAckPacket
+	pending: List[Packet]
+}
+
+def Client {
+	/// Pure-Lin MQTT TCP client supporting MQTT 3.1.1 and MQTT 5.0 (QoS 0 and QoS 1).
+	///
+	/// Call `Disconnect()` or `Close()` (e.g. `defer { client.Close() }`) when finished.
+
+	/// Connects to an MQTT 3.1.1 broker at `host:port` with `clientId` and clean session.
+	pub fun Connect(host: String, port: I64, clientId: String) -> Client ! MqttError {
+		var opts = Options.Default()
+		opts.host = host
+		opts.port = port
+		opts.clientId = clientId
+		Client.ConnectWithOptions(opts)
+	}
+
+	/// Connects to an MQTT broker using full `Options` (protocol version, auth, will, timeouts, properties).
+
+	pub fun ConnectWithOptions(opts: Options) -> Client ! MqttError {
+		if opts.port <= 0 || opts.port > 65535 {
+			return .Err(MqttError.InvalidArgument("invalid port: ${opts.port}"))
+		}
+		let ip = match net.ResolveHost(opts.host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e))
+		}
+		var stream = match net.TcpStream.Connect(ip, opts.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MqttError.Io("connect failed: " + e))
+		}
+		if opts.readTimeoutMs > 0 {
+			stream.SetReadTimeoutMs(opts.readTimeoutMs)
+		}
+		if opts.writeTimeoutMs > 0 {
+			stream.SetWriteTimeoutMs(opts.writeTimeoutMs)
+		}
+
+		var client = Client{
+			stream: stream
+			decoder: Decoder.New(opts.protocol)
+			protocol: opts.protocol
+			nextPacketId: 1 as U16
+			closed: false
+			connAck: .None
+			pending: []
+		}
+
+		let connectPkt = Packet.Connect(ConnectPacket{
+			protocol: opts.protocol
+			clientId: opts.clientId
+			cleanSession: opts.cleanSession
+			keepAlive: opts.keepAlive
+			username: opts.username
+			password: opts.password
+			will: opts.will
+			properties: opts.properties
+		})
+
+		match client.SendPacket(connectPkt) {
+			.Ok(_) => {}
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+
+		let reply = match client.ReadRawPacket() {
+
+			.Ok(p) => p
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+
+		match reply {
+			.ConnAck(ca) => {
+				if ca.returnCode != 0 as U8 {
+					client.Close()
+					return .Err(MqttError.ConnectionRefused(ca.returnCode, "broker refused connection with code ${ca.returnCode as I64}"))
+				}
+				client.connAck = .Some(ca)
+				.Ok(client)
+			}
+			_ => {
+				client.Close()
+				.Err(MqttError.UnexpectedPacket("expected CONNACK after CONNECT"))
+			}
+		}
+	}
+
+	/// Wraps an already-connected `std.net.TcpStream` in a `Client` without sending `CONNECT`.
+
+	pub fun FromStream(stream: net.TcpStream, protocol: ProtocolVersion) -> Client {
+		Client{
+			stream: stream
+			decoder: Decoder.New(protocol)
+			protocol: protocol
+			nextPacketId: 1 as U16
+			closed: false
+			connAck: .None
+			pending: []
+		}
+	}
+
+	/// Returns the negotiated MQTT protocol version.
+
+	pub fun Protocol(self) -> ProtocolVersion {
+		self.protocol
+	}
+
+	/// Returns the `ConnAckPacket` received during `Connect`, if any.
+
+	pub fun ConnAck(self) -> ?ConnAckPacket {
+		self.connAck
+	}
+
+	/// Returns `true` if this client has been closed or disconnected.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
+
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		self.stream.SetReadTimeoutMs(ms)
+	}
+
+	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
+
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		self.stream.SetWriteTimeoutMs(ms)
+	}
+
+	/// Allocates the next non-zero MQTT Packet Identifier (`1..=65535`, wrapping around).
+
+	pub fun NextPacketId(var self) -> U16 {
+		let id = self.nextPacketId
+		let next = id as I64 + 1
+		self.nextPacketId = if next > 65535 { 1 as U16 } else { next as U16 }
+		id
+	}
+
+	fun SendAll(var self, data: List[U8]) -> Unit ! MqttError {
+		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
+		let payload = BytesToString(data)
+		var pos = 0
+		let total = payload.Len()
+		for pos < total {
+			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
+			match self.stream.Send(chunk) {
+				.Ok(n) => {
+					if n <= 0 { return .Err(MqttError.Io("socket wrote 0 bytes")) }
+					pos += n
+				}
+				.Err(e) => return .Err(MqttError.Io(e))
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Encodes and sends `pkt` over the TCP connection.
+
+	pub fun SendPacket(var self, pkt: Packet) -> Unit ! MqttError {
+		let wire = try EncodePacket(pkt, self.protocol)
+		self.SendAll(wire)
+	}
+
+	fun ReadRawPacket(var self) -> Packet ! MqttError {
+		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
+		for true {
+			if let .Some(pkt) = try self.decoder.DecodeNext() {
+				return .Ok(pkt)
+			}
+			match self.stream.Recv(4096) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						return .Err(MqttError.Incomplete("unexpected EOF from broker"))
+					}
+					self.decoder.FeedString(chunk)
+				}
+				.Err(e) => return .Err(MqttError.Io(e))
+			}
+		}
+		.Err(MqttError.Incomplete("unexpected EOF from broker"))
+	}
+
+	/// Reads the next incoming MQTT packet, returning any queued interleaved packets first.
+
+	pub fun ReadPacket(var self) -> Packet ! MqttError {
+		if self.pending.Len() > 0 {
+			let first = self.pending[0]
+			let rest: List[Packet] = []
+			var i = 1
+			for i < self.pending.Len() {
+				rest.Push(self.pending[i])
+				i += 1
+			}
+			self.pending = rest
+			return .Ok(first)
+		}
+		self.ReadRawPacket()
+	}
+
+	/// Publishes a binary payload to `topic` at `qos` (QoS 0 or QoS 1).
+	///
+	/// For QoS 1, waits for the matching `PUBACK` from the broker (queueing any interleaved packets).
+
+	pub fun Publish(var self, topic: String, payload: List[U8], qos: QoS, retain: Bool) -> Unit ! MqttError {
+		self.PublishWithProperties(topic, payload, qos, retain, [])
+	}
+
+	/// Publishes a UTF-8 string payload to `topic` at `qos` (QoS 0 or QoS 1).
+
+	pub fun PublishString(var self, topic: String, payload: String, qos: QoS, retain: Bool) -> Unit ! MqttError {
+		self.PublishWithProperties(topic, StringToBytes(payload), qos, retain, [])
+	}
+
+	/// Publishes a binary payload to `topic` with MQTT 5.0 properties.
+
+	pub fun PublishWithProperties(var self, topic: String, payload: List[U8], qos: QoS, retain: Bool, properties: List[Property]) -> Unit ! MqttError {
+		let pktId: U16 = match qos {
+			.AtMostOnce => 0 as U16
+			.AtLeastOnce => self.NextPacketId()
+		}
+		let pkt = Packet.Publish(PublishPacket{
+			dup: false
+			qos: qos
+			retain: retain
+			topic: topic
+			packetId: pktId
+			payload: payload
+			properties: properties
+		})
+		try self.SendPacket(pkt)
+
+		match qos {
+			.AtMostOnce => .Ok(.())
+			.AtLeastOnce => {
+				for true {
+					let incoming = try self.ReadRawPacket()
+					match incoming {
+						.PubAck(pa) => {
+							if pa.packetId == pktId {
+								if self.protocol.IsV5() && pa.reasonCode as I64 >= 0x80 {
+									return .Err(MqttError.New(.Protocol, pa.reasonCode, "PUBACK rejected with reason code ${pa.reasonCode as I64}"))
+								}
+								return .Ok(.())
+							}
+							self.pending.Push(.PubAck(pa))
+						}
+						other => {
+							self.pending.Push(other)
+						}
+					}
+				}
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Subscribes to a single `topicFilter` at `qos` and returns the broker's granted return/reason code.
+
+	pub fun Subscribe(var self, topicFilter: String, qos: QoS) -> U8 ! MqttError {
+		let codes = try self.SubscribeMany([TopicFilter.New(topicFilter, qos)])
+		if codes.Len() == 0 {
+			return .Err(MqttError.Protocol("empty SUBACK return codes"))
+		}
+		.Ok(codes[0])
+	}
+
+	/// Subscribes to multiple topic filters and returns the broker's return/reason codes from `SUBACK`.
+
+	pub fun SubscribeMany(var self, topics: List[TopicFilter]) -> List[U8] ! MqttError {
+		if topics.Len() == 0 {
+			return .Err(MqttError.InvalidArgument("topics must not be empty"))
+		}
+		let pktId = self.NextPacketId()
+		try self.SendPacket(.Subscribe(SubscribePacket{ packetId: pktId; topics: topics; properties: [] }))
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.SubAck(sa) => {
+					if sa.packetId == pktId { return .Ok(sa.returnCodes) }
+					self.pending.Push(.SubAck(sa))
+				}
+				other => {
+					self.pending.Push(other)
+				}
+			}
+		}
+		.Err(MqttError.Incomplete("unexpected EOF waiting for SUBACK"))
+	}
+
+	/// Unsubscribes from a single `topicFilter` and waits for `UNSUBACK`.
+
+	pub fun Unsubscribe(var self, topicFilter: String) -> Unit ! MqttError {
+		self.UnsubscribeMany([topicFilter])
+	}
+
+	/// Unsubscribes from multiple topic filters and waits for `UNSUBACK`.
+
+	pub fun UnsubscribeMany(var self, topicFilters: List[String]) -> Unit ! MqttError {
+		if topicFilters.Len() == 0 {
+			return .Err(MqttError.InvalidArgument("topicFilters must not be empty"))
+		}
+		let pktId = self.NextPacketId()
+		try self.SendPacket(.Unsubscribe(UnsubscribePacket{ packetId: pktId; topics: topicFilters; properties: [] }))
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.UnsubAck(ua) => {
+					if ua.packetId == pktId { return .Ok(.()) }
+					self.pending.Push(.UnsubAck(ua))
+				}
+				other => {
+					self.pending.Push(other)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Sends a `PINGREQ` packet and waits for the broker's `PINGRESP`.
+
+	pub fun Ping(var self) -> Unit ! MqttError {
+		try self.SendPacket(.PingReq)
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.PingResp => return .Ok(.())
+				other => {
+					self.pending.Push(other)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Waits for and returns the next incoming `PublishPacket`.
+	///
+	/// Automatically sends `PUBACK` for incoming QoS 1 messages. Ignores `PINGRESP` frames
+	/// and returns an error if the broker sends `DISCONNECT`.
+
+	pub fun NextMessage(var self) -> PublishPacket ! MqttError {
+		for true {
+			let pkt = try self.ReadPacket()
+			match pkt {
+				.Publish(p) => {
+					match p.qos {
+						.AtLeastOnce => {
+							try self.SendPacket(.PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }))
+						}
+						.AtMostOnce => {}
+					}
+					return .Ok(p)
+				}
+				.PingResp => {
+					continue
+				}
+				.Disconnect(d) => {
+					self.Close()
+					return .Err(MqttError.New(.Closed, d.reasonCode, "broker sent DISCONNECT"))
+				}
+				_ => {
+					continue
+				}
+			}
+		}
+		.Err(MqttError.Incomplete("unexpected EOF waiting for PUBLISH"))
+	}
+
+	/// Sends a normal `DISCONNECT` packet and closes the underlying TCP stream.
+
+	pub fun Disconnect(var self) -> Unit ! MqttError {
+		self.DisconnectWithReason(0 as U8, [])
+	}
+
+	/// Sends a `DISCONNECT` packet with an MQTT 5.0 reason code and properties, then closes the stream.
+
+	pub fun DisconnectWithReason(var self, reasonCode: U8, properties: List[Property]) -> Unit ! MqttError {
+		if self.closed { return .Ok(.()) }
+		let res = self.SendPacket(.Disconnect(DisconnectPacket{ reasonCode: reasonCode; properties: properties }))
+		self.Close()
+		res
+	}
+
+	/// Closes the underlying TCP connection without sending a `DISCONNECT` packet.
+
+	pub fun Close(var self) {
+		if !self.closed {
+			self.stream.Close()
+			self.closed = true
+		}
+	}
+}
