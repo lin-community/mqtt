@@ -790,3 +790,80 @@ fun TestConnAckSessionPresentRule(t: ^testing.Test) {
 		_ => t.Error("expected ConnAck")
 	}
 }
+
+@Test
+fun TestMqtt5PropertyEdgeCases(t: ^testing.Test) {
+	// Duplicate Subscription Identifier is legal in PUBLISH but illegal in SUBSCRIBE.
+	let pubPkt = PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1), .VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2)]
+	}
+	let pw = MustEncode(t, .Publish(pubPkt), .V5)
+	match MustDecode(t, pw, .V5) {
+		.Publish(p) => t.Equal(p.properties.Len(), 2)
+		_ => t.Error("expected Publish")
+	}
+	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
+		packetId: 1 as U16
+		topics: [TopicFilter.New("a", .AtMostOnce)]
+		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1), .VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2)]
+	}), .V5)
+	ExpectDecodeErr(t, [0x82 as U8, 0x0B as U8, 0x00 as U8, 0x01 as U8, 0x04 as U8, 0x0B as U8, 0x01 as U8, 0x0B as U8, 0x02 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8], .V5)
+
+	// Response Topic must be a valid topic name without wildcards.
+	ExpectEncodeErr(t, .Publish(PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [.Utf8String(PROP_RESPONSE_TOPIC, "a/+")]
+	}), .V5)
+	ExpectDecodeErr(t, [0x30 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, b't', 0x06 as U8, 0x08 as U8, 0x00 as U8, 0x03 as U8, b'a', b'/', b'+'], .V5)
+	let okResp = MustEncode(t, .Publish(PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [.Utf8String(PROP_RESPONSE_TOPIC, "reply/a")]
+	}), .V5)
+	match MustDecode(t, okResp, .V5) {
+		.Publish(p) => t.Equal(p.properties.Len(), 1)
+		_ => t.Error("expected Publish")
+	}
+
+	// Authentication Data requires an Authentication Method in CONNECT/CONNACK.
+	ExpectEncodeErr(t, .Connect(ConnectPacket{
+		protocol: .V5
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: [.BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8])]
+	}), .V5)
+	ExpectDecodeErr(t, [0x20 as U8, 0x07 as U8, 0x00 as U8, 0x00 as U8, 0x04 as U8, 0x16 as U8, 0x00 as U8, 0x01 as U8, 0xAA as U8], .V5)
+	let okAuth = MustEncode(t, .Connect(ConnectPacket{
+		protocol: .V5
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: [.Utf8String(PROP_AUTHENTICATION_METHOD, "PLAIN"), .BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8])]
+	}), .V5)
+	match MustDecode(t, okAuth, .V5) {
+		.Connect(c) => t.Equal(c.properties.Len(), 2)
+		_ => t.Error("expected Connect")
+	}
+}

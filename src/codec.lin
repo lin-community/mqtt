@@ -274,6 +274,9 @@ fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! Mq
 				if !IsValidMqttUtf8(s) {
 					return .Err(MqttError.Protocol("property UTF-8 string is invalid"))
 				}
+				if pid == 0x08 as U8 && !IsValidTopicName(s) {
+					return .Err(MqttError.Protocol("Response Topic is not a valid MQTT topic name"))
+				}
 			}
 			.BinaryData(pid, data) => {
 				if !(pid == 0x09 as U8 || pid == 0x16 as U8) {
@@ -292,7 +295,17 @@ fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! Mq
 				}
 			}
 		}
-		if id != 0x26 as U8 && id != 0x0B as U8 {
+		let repeatable = if id == 0x26 as U8 {
+			true
+		} else if id == 0x0B as U8 {
+			match ctx {
+				.Publish => true
+				_ => false
+			}
+		} else {
+			false
+		}
+		if !repeatable {
 			var j = 0
 			for j < seen.Len() {
 				if seen[j] == id {
@@ -303,6 +316,28 @@ fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! Mq
 		}
 		seen.Push(id)
 		i += 1
+	}
+	let checkAuth = match ctx {
+		.Connect => true
+		.ConnAck => true
+		_ => false
+	}
+	if checkAuth {
+		var hasMethod = false
+		var hasData = false
+		var k = 0
+		for k < seen.Len() {
+			if seen[k] == 0x15 as U8 {
+				hasMethod = true
+			}
+			if seen[k] == 0x16 as U8 {
+				hasData = true
+			}
+			k += 1
+		}
+		if hasData && !hasMethod {
+			return .Err(MqttError.Protocol("Authentication Data requires Authentication Method"))
+		}
 	}
 	.Ok(.())
 }
