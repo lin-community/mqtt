@@ -30,7 +30,7 @@ Add `lin-community/mqtt` to your `lin.toml` / 在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-"lin-community/mqtt" = "^0.1.0"
+"lin-community/mqtt" = "^0.1.1"
 ```
 
 Then fetch and build / 拉取并构建：
