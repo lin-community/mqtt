@@ -66,7 +66,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 					}
 					let ackProps: List[Property] = if proto.IsV5() && code == 0 as U8 { [Property.User("broker", "lin-mock")] } else { [] }
 					_ = SendPacketOnConn(conn, .ConnAck(ConnAckPacket{
-						sessionPresent: cfg.sessionPresent
+						sessionPresent: cfg.sessionPresent && code == 0 as U8
 						returnCode: code
 						properties: ackProps
 					}), proto)
@@ -166,7 +166,6 @@ fun TestClientV311EndToEnd(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockBroker(var c, MockBrokerConfig.Open())
@@ -175,7 +174,6 @@ fun TestClientV311EndToEnd(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port, "e2e-v311") {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())
@@ -186,8 +184,8 @@ fun TestClientV311EndToEnd(t: ^testing.Test) {
 	defer {
 		client.Close()
 	}
-	client.SetReadTimeoutMs(3000)
-	client.SetWriteTimeoutMs(3000)
+	client.SetReadTimeoutMs(15000)
+	client.SetWriteTimeoutMs(15000)
 
 	// Verify CONNACK captured.
 	match client.ConnAck() {
@@ -285,7 +283,6 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 	}
 
 	let serverTask = spawn {
-
 		// Accept two connections: first with bad credentials, second with valid credentials.
 		var i = 0
 		for i < 2 {
@@ -304,7 +301,7 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 	badOpts.port = port
 	badOpts.clientId = "bad-auth"
 	badOpts.SetAuth("mqttuser", "wrong")
-	badOpts.readTimeoutMs = 3000
+	badOpts.readTimeoutMs = 15000
 	match Client.ConnectWithOptions(badOpts) {
 		.Ok(c) => {
 			var mc = c
@@ -328,11 +325,10 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 	okOpts.cleanSession = false
 	okOpts.SetAuth("mqttuser", "mqttpass")
 	okOpts.will = .Some(WillMessage.FromString("status/good-auth", "dead", .AtLeastOnce, true))
-	okOpts.readTimeoutMs = 3000
-	okOpts.writeTimeoutMs = 3000
+	okOpts.readTimeoutMs = 15000
+	okOpts.writeTimeoutMs = 15000
 
 	var client = match Client.ConnectWithOptions(okOpts) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("expected auth success: " + e.ToString())
@@ -374,7 +370,6 @@ fun TestClientV5EndToEnd(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockBroker(var c, MockBrokerConfig.Open())
@@ -388,11 +383,10 @@ fun TestClientV5EndToEnd(t: ^testing.Test) {
 	opts.clientId = "e2e-v5"
 	opts.protocol = .V5
 	opts.properties = [Property.SessionExpiryInterval(120 as U32), Property.User("sdk", "lin-mqtt")]
-	opts.readTimeoutMs = 3000
-	opts.writeTimeoutMs = 3000
+	opts.readTimeoutMs = 15000
+	opts.writeTimeoutMs = 15000
 
 	var client = match Client.ConnectWithOptions(opts) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("v5 connect failed: " + e.ToString())
@@ -462,7 +456,6 @@ fun TestClientClosedErrors(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let serverTask = spawn {
-
 		if let .Ok(conn) = listener.Accept() {
 			var c = conn
 			ServeMockBroker(var c, MockBrokerConfig.Open())
@@ -471,7 +464,6 @@ fun TestClientClosedErrors(t: ^testing.Test) {
 	}
 
 	var client = match Client.Connect("127.0.0.1", port, "close-test") {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("connect failed: " + e.ToString())

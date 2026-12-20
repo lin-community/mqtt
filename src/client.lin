@@ -123,7 +123,6 @@ def Client {
 		}
 
 		let reply = match client.ReadRawPacket() {
-
 			.Ok(p) => p
 			.Err(e) => {
 				client.Close()

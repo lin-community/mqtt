@@ -598,3 +598,195 @@ fun TestMalformedPacketsRejected(t: ^testing.Test) {
 		.Ok(_) => false
 	})
 }
+
+@Test
+fun TestTopicUtf8AndFilterValidation(t: ^testing.Test) {
+	// Valid multi-byte UTF-8 topic round trips.
+	let topic = "传感器/温度"
+	let wire = MustEncode(t, .Publish(PublishPacket.FromString(topic, "值", .AtMostOnce, false, 0 as U16)), .V311)
+	match MustDecode(t, wire, .V311) {
+		.Publish(p) => t.Equal(p.topic, topic)
+		_ => t.Error("expected UTF-8 Publish")
+	}
+
+	// Invalid UTF-8 byte sequences are rejected on encode.
+	let overlong = BytesToString([0xC0 as U8, 0x80 as U8])
+	let surrogate = BytesToString([0xED as U8, 0xA0 as U8, 0x80 as U8])
+	let loneCont = BytesToString([0x80 as U8])
+	ExpectEncodeErr(t, .Publish(PublishPacket.FromString(overlong, "x", .AtMostOnce, false, 0 as U16)), .V311)
+	ExpectEncodeErr(t, .Publish(PublishPacket.FromString(surrogate, "x", .AtMostOnce, false, 0 as U16)), .V311)
+	ExpectEncodeErr(t, .Publish(PublishPacket.FromString(loneCont, "x", .AtMostOnce, false, 0 as U16)), .V311)
+	// Decode rejects a surrogates-encoded PUBLISH topic (fixed header 0x30, remaining 5, topic len 3).
+	ExpectDecodeErr(t, [0x30 as U8, 0x05 as U8, 0x00 as U8, 0x03 as U8, 0xED as U8, 0xA0 as U8, 0x80 as U8], .V311)
+
+	// Wildcards are rejected in PUBLISH and Will topic names.
+	ExpectEncodeErr(t, .Publish(PublishPacket.FromString("a/+/b", "x", .AtMostOnce, false, 0 as U16)), .V311)
+	ExpectEncodeErr(t, .Publish(PublishPacket.FromString("a/#", "x", .AtMostOnce, false, 0 as U16)), .V311)
+	ExpectDecodeErr(t, [0x30 as U8, 0x06 as U8, 0x00 as U8, 0x04 as U8, b'a', b'/', b'+', b'b'], .V311)
+	let badWill = WillMessage.FromString("will/+", "x", .AtMostOnce, false)
+	ExpectEncodeErr(t, .Connect(ConnectPacket{
+		protocol: .V311
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .Some(badWill)
+		properties: []
+	}), .V311)
+
+	// SUBSCRIBE and UNSUBSCRIBE filter validation.
+	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
+		packetId: 1 as U16
+		topics: [TopicFilter.New("a/#/b", .AtMostOnce)]
+		properties: []
+	}), .V311)
+	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
+		packetId: 1 as U16
+		topics: [TopicFilter.New("a+", .AtMostOnce)]
+		properties: []
+	}), .V311)
+	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
+		packetId: 1 as U16
+		topics: [TopicFilter.New("a/#x", .AtMostOnce)]
+		properties: []
+	}), .V311)
+	ExpectEncodeErr(t, .Unsubscribe(UnsubscribePacket{ packetId: 1 as U16; topics: ["a/#/b"]; properties: [] }), .V311)
+	// Decode rejects invalid SUBSCRIBE filter "a/#/b".
+	ExpectDecodeErr(t, [0x82 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x05 as U8, b'a', b'/', b'#', b'/', b'b', 0x00 as U8], .V311)
+
+	// Valid filters still round trip.
+	let okSub = MustEncode(t, .Subscribe(SubscribePacket{
+		packetId: 5 as U16
+		topics: [TopicFilter.New("a/+/b", .AtMostOnce), TopicFilter.New("a/#", .AtLeastOnce), TopicFilter.New("#", .AtMostOnce)]
+		properties: []
+	}), .V311)
+	match MustDecode(t, okSub, .V311) {
+		.Subscribe(s) => t.Equal(s.topics.Len(), 3)
+		_ => t.Error("expected Subscribe")
+	}
+}
+
+@Test
+fun TestMqtt5PropertyValidation(t: ^testing.Test) {
+	// Duplicate user properties are allowed and round trip.
+	let c = ConnectPacket{
+		protocol: .V5
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: [Property.SessionExpiryInterval(10 as U32), Property.User("a", "1"), Property.User("a", "2")]
+	}
+	let cw = MustEncode(t, .Connect(c), .V5)
+	match MustDecode(t, cw, .V5) {
+		.Connect(cc) => t.Equal(cc.properties.Len(), 3)
+		_ => t.Error("expected Connect")
+	}
+
+	// Context violations rejected on encode.
+	ExpectEncodeErr(t, .Publish(PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [Property.SessionExpiryInterval(1 as U32)]
+	}), .V5)
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
+		sessionPresent: false
+		returnCode: 0 as U8
+		properties: [Property.ContentType("text/plain")]
+	}), .V5)
+
+	// Duplicate non-repeatable property.
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
+		sessionPresent: false
+		returnCode: 0 as U8
+		properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 10 as U16), .TwoByteInt(PROP_RECEIVE_MAXIMUM, 20 as U16)]
+	}), .V5)
+
+	// Value range checks.
+	ExpectEncodeErr(t, .Publish(PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [.Byte(PROP_PAYLOAD_FORMAT_INDICATOR, 2 as U8)]
+	}), .V5)
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
+		sessionPresent: false
+		returnCode: 0 as U8
+		properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 0 as U16)]
+	}), .V5)
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
+		sessionPresent: false
+		returnCode: 0 as U8
+		properties: [.FourByteInt(PROP_MAXIMUM_PACKET_SIZE, 0 as U32)]
+	}), .V5)
+	ExpectEncodeErr(t, .Publish(PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "t"
+		packetId: 0 as U16
+		payload: []
+		properties: [.TwoByteInt(PROP_TOPIC_ALIAS, 0 as U16)]
+	}), .V5)
+	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
+		packetId: 1 as U16
+		topics: [TopicFilter.New("a", .AtMostOnce)]
+		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 0)]
+	}), .V5)
+
+	// Mismatched property variant / invalid UTF-8 in property string.
+	ExpectEncodeErr(t, .Connect(ConnectPacket{
+		protocol: .V5
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: [.Utf8String(PROP_SESSION_EXPIRY_INTERVAL, "x")]
+	}), .V5)
+	ExpectEncodeErr(t, .Connect(ConnectPacket{
+		protocol: .V5
+		clientId: "c"
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: [Property.User(BytesToString([0xED as U8, 0xA0 as U8, 0x80 as U8]), "v")]
+	}), .V5)
+
+	// Decode rejects context violation (Payload Format Indicator in CONNACK).
+	ExpectDecodeErr(t, [0x20 as U8, 0x05 as U8, 0x00 as U8, 0x00 as U8, 0x02 as U8, 0x01 as U8, 0x00 as U8], .V5)
+	// Decode rejects duplicate Receive Maximum in CONNACK.
+	ExpectDecodeErr(t, [0x20 as U8, 0x09 as U8, 0x00 as U8, 0x00 as U8, 0x06 as U8, 0x21 as U8, 0x01 as U8, 0x00 as U8, 0x21 as U8, 0x01 as U8, 0x00 as U8], .V5)
+}
+
+@Test
+fun TestConnAckSessionPresentRule(t: ^testing.Test) {
+	// Non-zero return/reason code with sessionPresent=1 is invalid on encode and decode.
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{ sessionPresent: true; returnCode: 4 as U8; properties: [] }), .V311)
+	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{ sessionPresent: true; returnCode: 0x80 as U8; properties: [] }), .V5)
+	ExpectDecodeErr(t, [0x20 as U8, 0x02 as U8, 0x01 as U8, 0x04 as U8], .V311)
+	ExpectDecodeErr(t, [0x20 as U8, 0x02 as U8, 0x01 as U8, 0x80 as U8], .V5)
+
+	// Non-zero code with sessionPresent=0 remains valid.
+	let w = MustEncode(t, .ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 4 as U8; properties: [] }), .V311)
+	match MustDecode(t, w, .V311) {
+		.ConnAck(ca) => {
+			t.Equal(ca.returnCode as I64, 4)
+			t.Assert(!ca.sessionPresent)
+		}
+		_ => t.Error("expected ConnAck")
+	}
+}
