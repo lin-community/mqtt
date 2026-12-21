@@ -56,6 +56,7 @@ pub struct Client {
 	closed: Bool
 	connAck: ?ConnAckPacket
 	pending: List[Packet]
+	pendingHead: I64
 }
 
 def Client {
@@ -86,6 +87,7 @@ def Client {
 			.Ok(s) => s
 			.Err(e) => return .Err(MqttError.Io("connect failed: " + e))
 		}
+		_ = stream.SetNoDelay(true)
 		if opts.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(opts.readTimeoutMs)
 		}
@@ -101,6 +103,7 @@ def Client {
 			closed: false
 			connAck: .None
 			pending: []
+			pendingHead: 0
 		}
 
 		let connectPkt = Packet.Connect(ConnectPacket{
@@ -157,6 +160,7 @@ def Client {
 			closed: false
 			connAck: .None
 			pending: []
+			pendingHead: 0
 		}
 	}
 
@@ -201,20 +205,36 @@ def Client {
 
 	fun SendAll(var self, data: List[U8]) -> Unit ! MqttError {
 		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
-		let payload = BytesToString(data)
-		var pos = 0
-		let total = payload.Len()
-		for pos < total {
-			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
-			match self.stream.Send(chunk) {
-				.Ok(n) => {
-					if n <= 0 { return .Err(MqttError.Io("socket wrote 0 bytes")) }
-					pos += n
-				}
-				.Err(e) => return .Err(MqttError.Io(e))
-			}
+		match self.stream.SendAll(BytesToString(data)) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MqttError.Io(e))
 		}
-		.Ok(.())
+	}
+
+	fun EnqueuePending(var self, pkt: Packet) {
+		self.pending.Push(pkt)
+	}
+
+	fun PopPending(var self) -> ?Packet {
+		let len = self.pending.Len()
+		if self.pendingHead >= len {
+			self.pending.Clear()
+			self.pendingHead = 0
+			return .None
+		}
+		let pkt = self.pending[self.pendingHead]
+		self.pendingHead += 1
+		let remaining = len - self.pendingHead
+		if remaining == 0 {
+			self.pending.Clear()
+			self.pendingHead = 0
+		} else if self.pendingHead >= 64 && self.pendingHead >= remaining {
+			let rest: List[Packet] = List[Packet].WithCapacity(remaining)
+			rest.AppendSlice(self.pending[self.pendingHead..len])
+			self.pending = rest
+			self.pendingHead = 0
+		}
+		.Some(pkt)
 	}
 
 	/// Encodes and sends `pkt` over the TCP connection.
@@ -246,16 +266,8 @@ def Client {
 	/// Reads the next incoming MQTT packet, returning any queued interleaved packets first.
 
 	pub fun ReadPacket(var self) -> Packet ! MqttError {
-		if self.pending.Len() > 0 {
-			let first = self.pending[0]
-			let rest: List[Packet] = []
-			var i = 1
-			for i < self.pending.Len() {
-				rest.Push(self.pending[i])
-				i += 1
-			}
-			self.pending = rest
-			return .Ok(first)
+		if let .Some(pkt) = self.PopPending() {
+			return .Ok(pkt)
 		}
 		self.ReadRawPacket()
 	}
@@ -305,10 +317,10 @@ def Client {
 								}
 								return .Ok(.())
 							}
-							self.pending.Push(.PubAck(pa))
+							self.EnqueuePending(.PubAck(pa))
 						}
 						other => {
-							self.pending.Push(other)
+							self.EnqueuePending(other)
 						}
 					}
 				}
@@ -340,10 +352,10 @@ def Client {
 			match incoming {
 				.SubAck(sa) => {
 					if sa.packetId == pktId { return .Ok(sa.returnCodes) }
-					self.pending.Push(.SubAck(sa))
+					self.EnqueuePending(.SubAck(sa))
 				}
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}
@@ -369,10 +381,10 @@ def Client {
 			match incoming {
 				.UnsubAck(ua) => {
 					if ua.packetId == pktId { return .Ok(.()) }
-					self.pending.Push(.UnsubAck(ua))
+					self.EnqueuePending(.UnsubAck(ua))
 				}
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}
@@ -388,7 +400,7 @@ def Client {
 			match incoming {
 				.PingResp => return .Ok(.())
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}

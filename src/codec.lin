@@ -16,7 +16,7 @@ pub struct VarIntResult {
 
 /// Encodes `value` (`0..=268435455`) as an MQTT Variable Byte Integer (1..4 bytes).
 pub fun EncodeVarInt(value: I64) -> List[U8] ! MqttError {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(4)
 	try WriteVarInt(out, value)
 	.Ok(out)
 }
@@ -171,11 +171,7 @@ fun WriteUtf8String(out: List[U8], s: String) -> Unit ! MqttError {
 		return .Err(MqttError.Protocol("invalid MQTT UTF-8 string"))
 	}
 	WriteU16(out, n as U16)
-	var i = 0
-	for i < n {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	out.AppendSlice(s.Bytes())
 	.Ok(.())
 }
 
@@ -185,20 +181,13 @@ fun WriteBinaryData(out: List[U8], data: List[U8]) -> Unit ! MqttError {
 		return .Err(MqttError.Protocol("binary data exceeds 65535 bytes"))
 	}
 	WriteU16(out, n as U16)
-	var i = 0
-	for i < n {
-		out.Push(data[i])
-		i += 1
-	}
+	out.AppendAll(data)
 	.Ok(.())
 }
 
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	var i = 0
-	for i < src.Len() {
-		dst.Push(src[i])
-		i += 1
-	}
+	if src.Len() == 0 { return }
+	dst.AppendAll(src)
 }
 
 enum PropertyContext {
@@ -226,7 +215,7 @@ fun PropertyAllowed(id: U8, ctx: PropertyContext) -> Bool {
 }
 
 fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! MqttError {
-	let seen: List[U8] = []
+	let seen: List[U8] = List[U8].WithCapacity(props.Len())
 	var i = 0
 	for i < props.Len() {
 		let p = props[i]
@@ -344,7 +333,7 @@ fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! Mq
 
 fun WriteProperties(out: List[U8], props: List[Property], ctx: PropertyContext) -> Unit ! MqttError {
 	try ValidateProperties(props, ctx)
-	let body: List[U8] = []
+	let body: List[U8] = List[U8].WithCapacity(4 + props.Len() * 8)
 	var i = 0
 	for i < props.Len() {
 		match props[i] {
@@ -461,13 +450,7 @@ def Reader {
 		if self.pos + len > self.end {
 			return .Err(MqttError.Protocol("truncated UTF-8 string"))
 		}
-		let sb = StringBuilder.New()
-		var i = 0
-		for i < len {
-			sb.AppendByte(self.data[self.pos + i])
-			i += 1
-		}
-		let s = sb.Build()
+		let s = String.FromBytes(self.data[self.pos..self.pos + len])
 		if !IsValidMqttUtf8(s) {
 			return .Err(MqttError.Protocol("invalid MQTT UTF-8 string"))
 		}
@@ -480,22 +463,21 @@ def Reader {
 		if self.pos + len > self.end {
 			return .Err(MqttError.Protocol("truncated binary data"))
 		}
-		let out: List[U8] = []
-		var i = 0
-		for i < len {
-			out.Push(self.data[self.pos + i])
-			i += 1
+		let out: List[U8] = List[U8].WithCapacity(len)
+		if len > 0 {
+			out.AppendSlice(self.data[self.pos..self.pos + len])
 		}
 		self.pos += len
 		.Ok(out)
 	}
 
 	fun ReadRestBytes(var self) -> List[U8] {
-		let out: List[U8] = []
-		for self.pos < self.end {
-			out.Push(self.data[self.pos])
-			self.pos += 1
+		let remaining = self.end - self.pos
+		let out: List[U8] = List[U8].WithCapacity(remaining)
+		if remaining > 0 {
+			out.AppendSlice(self.data[self.pos..self.end])
 		}
+		self.pos = self.end
 		out
 	}
 
@@ -505,7 +487,7 @@ def Reader {
 			return .Err(MqttError.Protocol("properties length exceeds remaining packet bounds"))
 		}
 		let propEnd = self.pos + propLen
-		let props: List[Property] = []
+		let props: List[Property] = List[Property].WithCapacity(4)
 		for self.pos < propEnd {
 			let id = try self.ReadU8()
 			let code = id as I64
@@ -543,11 +525,23 @@ def Reader {
 	}
 }
 
+fun EstimatePacketBodyCapacity(pkt: Packet) -> I64 {
+	match pkt {
+		.Publish(p) => 10 + p.topic.Len() + p.payload.Len()
+		.Connect(c) => 16 + c.clientId.Len()
+		.Subscribe(s) => 8 + s.topics.Len() * 16
+		.Unsubscribe(u) => 8 + u.topics.Len() * 16
+		.SubAck(sa) => 8 + sa.returnCodes.Len()
+		.UnsubAck(ua) => 8 + ua.reasonCodes.Len()
+		_ => 32
+	}
+}
+
 /// Encodes an MQTT `Packet` to wire bytes for the given `protocol` version.
 ///
 /// For `Packet.Connect`, `pkt.protocol` determines the wire encoding.
 pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttError {
-	let body: List[U8] = []
+	let body: List[U8] = List[U8].WithCapacity(EstimatePacketBodyCapacity(pkt))
 	var headerByte: U8 = 0 as U8
 
 	match pkt {
@@ -752,9 +746,10 @@ pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttE
 		}
 	}
 
-	let out: List[U8] = [headerByte]
+	let out: List[U8] = List[U8].WithCapacity(5 + body.Len())
+	out.Push(headerByte)
 	try WriteVarInt(out, body.Len())
-	AppendBytes(out, body)
+	out.AppendAll(body)
 	.Ok(out)
 }
 
@@ -1094,7 +1089,7 @@ def Decoder {
 	/// Creates a new `Decoder` configured for `protocol`.
 	pub fun New(protocol: ProtocolVersion) -> Decoder {
 		Decoder{
-			buf: []
+			buf: List[U8].New()
 			pos: 0
 			protocol: protocol
 			maxPacketSize: DEFAULT_MAX_PACKET_SIZE
@@ -1124,17 +1119,15 @@ def Decoder {
 	/// Appends raw bytes to the internal decode buffer.
 
 	pub fun Feed(var self, data: List[U8]) {
-		AppendBytes(self.buf, data)
+		if data.Len() == 0 { return }
+		self.buf.AppendAll(data)
 	}
 
 	/// Appends the raw bytes of `s` to the internal decode buffer.
 
 	pub fun FeedString(var self, s: String) {
-		var i = 0
-		for i < s.Len() {
-			self.buf.Push(s.ByteAt(i))
-			i += 1
-		}
+		if s.Len() == 0 { return }
+		self.buf.AppendSlice(s.Bytes())
 	}
 
 	/// Clears all buffered bytes and resets the read cursor.
@@ -1146,18 +1139,16 @@ def Decoder {
 
 	fun CompactIfNeeded(var self) {
 		if self.pos == 0 { return }
-		if self.pos >= self.buf.Len() {
+		let len = self.buf.Len()
+		if self.pos >= len {
 			self.buf.Clear()
 			self.pos = 0
 			return
 		}
-		if self.pos >= 4096 {
-			let next: List[U8] = []
-			var i = self.pos
-			for i < self.buf.Len() {
-				next.Push(self.buf[i])
-				i += 1
-			}
+		let remaining = len - self.pos
+		if self.pos >= 4096 && self.pos >= remaining {
+			let next: List[U8] = List[U8].WithCapacity(remaining)
+			next.AppendSlice(self.buf[self.pos..len])
 			self.buf = next
 			self.pos = 0
 		}

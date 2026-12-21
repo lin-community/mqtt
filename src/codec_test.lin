@@ -867,3 +867,134 @@ fun TestMqtt5PropertyEdgeCases(t: ^testing.Test) {
 		_ => t.Error("expected Connect")
 	}
 }
+
+@Test
+fun TestStreamingLargeFragmentedStream(t: ^testing.Test) {
+	let ping = MustEncode(t, .PingReq, .V311)
+	let pingResp = MustEncode(t, .PingResp, .V311)
+	let packetCount: I64 = 4000
+	let stream: List[U8] = List[U8].WithCapacity(packetCount * 2)
+	var i = 0
+	for i < packetCount {
+		if i % 2 == 0 {
+			stream.AppendAll(ping)
+		} else {
+			stream.AppendAll(pingResp)
+		}
+		i += 1
+	}
+
+	var dec = Decoder.New(.V311)
+	var decoded: I64 = 0
+	var fed: I64 = 0
+	for fed < stream.Len() {
+		let step = 1 + fed % 7
+		let end = if fed + step > stream.Len() { stream.Len() } else { fed + step }
+		dec.FeedString(String.FromBytes(stream[fed..end]))
+		fed = end
+		for true {
+			match dec.DecodeNext() {
+				.Ok(.Some(pkt)) => {
+					let expectPingReq = decoded % 2 == 0
+					match pkt {
+						.PingReq => t.Assert(expectPingReq)
+						.PingResp => t.Assert(!expectPingReq)
+						_ => t.Error("unexpected packet in fragmented stream")
+					}
+					decoded += 1
+				}
+				.Ok(.None) => break
+				.Err(e) => {
+					t.Fail("fragmented decode failed at packet ${decoded}: " + e.ToString())
+					return
+				}
+			}
+		}
+	}
+	t.Equal(decoded, packetCount)
+	t.Equal(dec.BufferedLen(), 0)
+
+	// A large burst fed at once must decode completely with linear head compaction.
+	let burstCount: I64 = 6000
+	let burst: List[U8] = List[U8].WithCapacity(burstCount * 2)
+	i = 0
+	for i < burstCount {
+		if i % 2 == 0 {
+			burst.AppendAll(ping)
+		} else {
+			burst.AppendAll(pingResp)
+		}
+		i += 1
+	}
+	var burstDec = Decoder.New(.V311)
+	burstDec.Feed(burst)
+	var burstDecoded: I64 = 0
+	for true {
+		match burstDec.DecodeNext() {
+			.Ok(.Some(pkt)) => {
+				let expectPingReq = burstDecoded % 2 == 0
+				match pkt {
+					.PingReq => t.Assert(expectPingReq)
+					.PingResp => t.Assert(!expectPingReq)
+					_ => t.Error("unexpected packet in burst stream")
+				}
+				burstDecoded += 1
+			}
+			.Ok(.None) => break
+			.Err(e) => {
+				t.Fail("burst decode failed at packet ${burstDecoded}: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(burstDecoded, burstCount)
+	t.Equal(burstDec.BufferedLen(), 0)
+}
+
+@Test
+fun TestStreamingCompactionPreservesPartialFrame(t: ^testing.Test) {
+	let ping = MustEncode(t, .PingReq, .V311)
+	let prefixCount: I64 = 3000
+	let publishWire = MustEncode(t, .Publish(PublishPacket.FromString("frag/topic", "abcdefghij", .AtMostOnce, false, 0 as U16)), .V311)
+	let splitAt = publishWire.Len() / 2
+	let combined: List[U8] = List[U8].WithCapacity(prefixCount * 2 + splitAt)
+	var i = 0
+	for i < prefixCount {
+		combined.AppendAll(ping)
+		i += 1
+	}
+	combined.AppendSlice(publishWire[0..splitAt])
+
+	var dec = Decoder.New(.V311)
+	dec.Feed(combined)
+	var decodedPings: I64 = 0
+	for true {
+		match dec.DecodeNext() {
+			.Ok(.Some(pkt)) => {
+				match pkt {
+					.PingReq => {
+						decodedPings += 1
+					}
+					_ => t.Error("expected only PINGREQ before partial frame")
+				}
+			}
+			.Ok(.None) => break
+			.Err(e) => {
+				t.Fail("prefix decode failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(decodedPings, prefixCount)
+	t.Equal(dec.BufferedLen(), splitAt)
+
+	dec.FeedString(String.FromBytes(publishWire[splitAt..publishWire.Len()]))
+	match dec.DecodeNext() {
+		.Ok(.Some(.Publish(p))) => {
+			t.Equal(p.topic, "frag/topic")
+			t.Equal(p.PayloadString(), "abcdefghij")
+		}
+		_ => t.Error("expected complete PUBLISH after feeding remaining fragment")
+	}
+	t.Equal(dec.BufferedLen(), 0)
+}

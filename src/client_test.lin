@@ -15,6 +15,13 @@ def MockBrokerConfig {
 	}
 }
 
+fun MustEncodeForTest(pkt: Packet, proto: ProtocolVersion) -> List[U8] {
+	match EncodePacket(pkt, proto) {
+		.Ok(b) => b
+		.Err(_) => []
+	}
+}
+
 fun SendPacketOnConn(conn: net.TcpStream, pkt: Packet, proto: ProtocolVersion) -> Bool {
 	let wire = match EncodePacket(pkt, proto) {
 		.Ok(b) => b
@@ -492,5 +499,128 @@ fun TestClientClosedErrors(t: ^testing.Test) {
 		.Ok(_) => t.Error("expected Closed error on ReadPacket after Close()")
 	}
 
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let queuedCount: I64 = 512
+
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			var c = conn
+			defer {
+				c.Close()
+			}
+			var dec = Decoder.New(.V311)
+			var handledFirstPing = false
+			for true {
+				let chunk = match c.Recv(4096) {
+					.Ok(s) => s
+					.Err(_) => break
+				}
+				if chunk.Len() == 0 { break }
+				dec.FeedString(chunk)
+				for true {
+					let pkt = match dec.DecodeNext() {
+						.Ok(.Some(p)) => p
+						.Ok(.None) => break
+						.Err(_) => return
+					}
+					match pkt {
+						.Connect(_) => {
+							if !SendPacketOnConn(c, .ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), ProtocolVersion.V311) {
+								return
+							}
+						}
+						.PingReq => {
+							if !handledFirstPing {
+								handledFirstPing = true
+								let burst: List[U8] = List[U8].WithCapacity(queuedCount * 24)
+								var i = 0
+								for i < queuedCount {
+									let item = MustEncodeForTest(.Publish(PublishPacket.FromString("burst/topic", "item-${i}", .AtMostOnce, false, 0 as U16)), .V311)
+									burst.AppendAll(item)
+									i += 1
+								}
+								let pingResp = MustEncodeForTest(.PingResp, .V311)
+								burst.AppendAll(pingResp)
+								match c.SendAll(BytesToString(burst)) {
+									.Ok(_) => {}
+									.Err(_) => return
+								}
+							} else {
+								if !SendPacketOnConn(c, .PingResp, ProtocolVersion.V311) { return }
+							}
+						}
+						.Disconnect(_) => return
+						_ => {}
+					}
+				}
+			}
+		}
+		true
+	}
+
+	var client = match Client.Connect("127.0.0.1", port, "pending-burst") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			_ = serverTask.Join()
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	client.SetReadTimeoutMs(15000)
+	client.SetWriteTimeoutMs(15000)
+
+	// Ping waits for PINGRESP while queueing all interleaved PUBLISH frames.
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ping failed: " + e.ToString())
+			_ = serverTask.Join()
+			return
+		}
+	}
+
+	var i = 0
+	for i < queuedCount {
+		match client.ReadPacket() {
+			.Ok(.Publish(p)) => {
+				t.Equal(p.topic, "burst/topic")
+				t.Equal(p.PayloadString(), "item-${i}")
+			}
+			.Ok(_) => t.Error("expected queued PUBLISH at index ${i}")
+			.Err(e) => {
+				t.Fail("ReadPacket failed at index ${i}: " + e.ToString())
+				break
+			}
+		}
+		i += 1
+	}
+
+	// Once the pending queue is drained, raw reads work again.
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("second ping failed: " + e.ToString())
+	}
+	match client.Disconnect() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("disconnect failed: " + e.ToString())
+	}
 	_ = serverTask.Join()
 }
