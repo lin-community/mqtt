@@ -2,6 +2,7 @@
 
 import std.net
 import std.testing
+import tls
 
 struct MockBrokerConfig {
 	requireUser: String
@@ -22,21 +23,49 @@ fun MustEncodeForTest(pkt: Packet, proto: ProtocolVersion) -> List[U8] {
 	}
 }
 
-fun SendPacketOnConn(conn: net.TcpStream, pkt: Packet, proto: ProtocolVersion) -> Bool {
+fun RepeatForTest(unit: String, count: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < count {
+		sb.Append(unit)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ListenV4(port: U16) -> net.TcpListener ! String {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(l) => .Ok(l)
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun ListenV6(port: U16) -> net.TcpListener ! String {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), port)) {
+		.Ok(l) => .Ok(l)
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun SendPacketOnTransport(var transport: Transport, pkt: Packet, proto: ProtocolVersion) -> Bool {
 	let wire = match EncodePacket(pkt, proto) {
 		.Ok(b) => b
 		.Err(_) => return false
 	}
-	let s = BytesToString(wire)
-	match conn.Send(s) {
+	match transport.WriteAll(wire.AsSlice()) {
 		.Ok(_) => true
 		.Err(_) => false
 	}
 }
 
-fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
+fun SendPacketOnConn(var conn: net.TcpStream, pkt: Packet, proto: ProtocolVersion) -> Bool {
+	var transport = Transport.Plain(conn)
+	SendPacketOnTransport(var transport, pkt, proto)
+}
+
+fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 	defer {
-		conn.Close()
+		transport.Close()
 	}
 	var dec = Decoder.New(.V311)
 	var proto = ProtocolVersion.V311
@@ -45,12 +74,11 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 	var nextServerPktId: I64 = 100
 
 	for true {
-		let chunk = match conn.Recv(4096) {
-			.Ok(s) => s
+		let n = match dec.ReadMore[Transport](var transport, 4096) {
+			.Ok(got) => got
 			.Err(_) => break
 		}
-		if chunk.Len() == 0 { break }
-		dec.FeedString(chunk)
+		if n == 0 { break }
 
 		for true {
 			let pkt = match dec.DecodeNext() {
@@ -72,7 +100,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 						}
 					}
 					let ackProps: List[Property] = if proto.IsV5() && code == 0 as U8 { [Property.User("broker", "lin-mock")] } else { [] }
-					_ = SendPacketOnConn(conn, .ConnAck(ConnAckPacket{
+					_ = SendPacketOnTransport(var transport, .ConnAck(ConnAckPacket{
 						sessionPresent: cfg.sessionPresent && code == 0 as U8
 						returnCode: code
 						properties: ackProps
@@ -84,7 +112,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 					if !connected { return }
 					match p.qos {
 						.AtLeastOnce => {
-							if !SendPacketOnConn(conn, .PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }), proto) {
+							if !SendPacketOnTransport(var transport, .PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }), proto) {
 								return
 							}
 						}
@@ -101,7 +129,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 								id
 							}
 						}
-						if !SendPacketOnConn(conn, .Publish(PublishPacket{
+						if !SendPacketOnTransport(var transport, .Publish(PublishPacket{
 							dup: false
 							qos: delivQos
 							retain: p.retain
@@ -128,7 +156,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 						codes.Push(q)
 						i += 1
 					}
-					if !SendPacketOnConn(conn, .SubAck(SubAckPacket{ packetId: s.packetId; returnCodes: codes; properties: [] }), proto) {
+					if !SendPacketOnTransport(var transport, .SubAck(SubAckPacket{ packetId: s.packetId; returnCodes: codes; properties: [] }), proto) {
 						return
 					}
 				}
@@ -141,13 +169,13 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 						codes.Push(0 as U8)
 						i += 1
 					}
-					if !SendPacketOnConn(conn, .UnsubAck(UnsubAckPacket{ packetId: u.packetId; reasonCodes: codes; properties: [] }), proto) {
+					if !SendPacketOnTransport(var transport, .UnsubAck(UnsubAckPacket{ packetId: u.packetId; reasonCodes: codes; properties: [] }), proto) {
 						return
 					}
 				}
 				.PingReq => {
 					if !connected { return }
-					if !SendPacketOnConn(conn, .PingResp, proto) { return }
+					if !SendPacketOnTransport(var transport, .PingResp, proto) { return }
 				}
 				.Disconnect(_) => {
 					return
@@ -160,7 +188,7 @@ fun ServeMockBroker(var conn: net.TcpStream, cfg: MockBrokerConfig) {
 
 @Test
 fun TestClientV311EndToEnd(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0 as U16) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listen failed: " + e)
@@ -170,12 +198,12 @@ fun TestClientV311EndToEnd(t: ^testing.Test) {
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
-			var c = conn
-			ServeMockBroker(var c, MockBrokerConfig.Open())
+			var transport = Transport.Plain(conn)
+			ServeMockBroker(var transport, MockBrokerConfig.Open())
 		}
 		true
 	}
@@ -271,7 +299,7 @@ fun TestClientV311EndToEnd(t: ^testing.Test) {
 
 @Test
 fun TestClientAuthAndWillV311(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0 as U16) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listen failed: " + e)
@@ -281,7 +309,7 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let cfg = MockBrokerConfig{
 		requireUser: "mqttuser"
@@ -294,8 +322,8 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 		var i = 0
 		for i < 2 {
 			if let .Ok(conn) = listener.Accept() {
-				var c = conn
-				ServeMockBroker(var c, cfg)
+				var transport = Transport.Plain(conn)
+				ServeMockBroker(var transport, cfg)
 			}
 			i += 1
 		}
@@ -364,7 +392,7 @@ fun TestClientAuthAndWillV311(t: ^testing.Test) {
 
 @Test
 fun TestClientV5EndToEnd(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0 as U16) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listen failed: " + e)
@@ -374,12 +402,12 @@ fun TestClientV5EndToEnd(t: ^testing.Test) {
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
-			var c = conn
-			ServeMockBroker(var c, MockBrokerConfig.Open())
+			var transport = Transport.Plain(conn)
+			ServeMockBroker(var transport, MockBrokerConfig.Open())
 		}
 		true
 	}
@@ -450,7 +478,7 @@ fun TestClientV5EndToEnd(t: ^testing.Test) {
 
 @Test
 fun TestClientClosedErrors(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0 as U16) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listen failed: " + e)
@@ -460,12 +488,12 @@ fun TestClientClosedErrors(t: ^testing.Test) {
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
-			var c = conn
-			ServeMockBroker(var c, MockBrokerConfig.Open())
+			var transport = Transport.Plain(conn)
+			ServeMockBroker(var transport, MockBrokerConfig.Open())
 		}
 		true
 	}
@@ -504,7 +532,7 @@ fun TestClientClosedErrors(t: ^testing.Test) {
 
 @Test
 fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match ListenV4(0 as U16) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("listen failed: " + e)
@@ -514,24 +542,23 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 	defer {
 		listener.Close()
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let queuedCount: I64 = 512
 
 	let serverTask = spawn {
 		if let .Ok(conn) = listener.Accept() {
-			var c = conn
+			var transport = Transport.Plain(conn)
 			defer {
-				c.Close()
+				transport.Close()
 			}
 			var dec = Decoder.New(.V311)
 			var handledFirstPing = false
 			for true {
-				let chunk = match c.Recv(4096) {
-					.Ok(s) => s
+				let n = match dec.ReadMore[Transport](var transport, 4096) {
+					.Ok(got) => got
 					.Err(_) => break
 				}
-				if chunk.Len() == 0 { break }
-				dec.FeedString(chunk)
+				if n == 0 { break }
 				for true {
 					let pkt = match dec.DecodeNext() {
 						.Ok(.Some(p)) => p
@@ -540,7 +567,7 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 					}
 					match pkt {
 						.Connect(_) => {
-							if !SendPacketOnConn(c, .ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), ProtocolVersion.V311) {
+							if !SendPacketOnTransport(var transport, .ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), ProtocolVersion.V311) {
 								return
 							}
 						}
@@ -556,12 +583,14 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 								}
 								let pingResp = MustEncodeForTest(.PingResp, .V311)
 								burst.AppendAll(pingResp)
-								match c.SendAll(BytesToString(burst)) {
+								match transport.WriteAll(burst.AsSlice()) {
 									.Ok(_) => {}
 									.Err(_) => return
 								}
 							} else {
-								if !SendPacketOnConn(c, .PingResp, ProtocolVersion.V311) { return }
+								if !SendPacketOnTransport(var transport, .PingResp, ProtocolVersion.V311) {
+									return
+								}
 							}
 						}
 						.Disconnect(_) => return
@@ -623,4 +652,361 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 		.Err(e) => t.Error("disconnect failed: " + e.ToString())
 	}
 	_ = serverTask.Join()
+}
+
+@Test
+fun TestOptionsBackwardCompatibleLiteral(t: ^testing.Test) {
+	// Existing no-TLS Options literal must keep compiling; new TLS fields default off/empty.
+	let oldLiteral = Options{
+		host: "127.0.0.1"
+		port: 1883
+		clientId: "legacy-literal"
+		protocol: .V311
+		cleanSession: true
+		keepAlive: 60 as U16
+		username: .None
+		password: .None
+		will: .None
+		properties: []
+		readTimeoutMs: 0
+		writeTimeoutMs: 0
+	}
+	t.Assert(!oldLiteral.tlsEnabled, "tlsEnabled must default to false")
+	t.Equal(oldLiteral.rootCaPem, "")
+	t.Equal(oldLiteral.serverName, "")
+	let defaults = Options.Default()
+	t.Assert(!defaults.tlsEnabled, "Options.Default must stay plaintext for compatibility")
+	t.Equal(defaults.rootCaPem, "")
+	t.Equal(defaults.serverName, "")
+}
+
+@Test
+fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
+	var listener = match ListenV6(0 as U16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		if let .Ok(conn) = listener.Accept() {
+			var transport = Transport.Plain(conn)
+			ServeMockBroker(var transport, MockBrokerConfig.Open())
+		}
+		true
+	}
+	var opts = Options.Default()
+	opts.host = "::1"
+	opts.port = port
+	opts.clientId = "e2e-v6"
+	opts.readTimeoutMs = 15000
+	opts.writeTimeoutMs = 15000
+	var client = match Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = serverTask.Join()
+			t.Fail("IPv6 connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	t.Assert(!client.IsTls(), "plaintext IPv6 client must not be TLS")
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("IPv6 ping failed: " + e.ToString())
+	}
+	let granted = client.Subscribe("v6/topic", .AtMostOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted as I64, 0)
+	match client.PublishString("v6/topic", "hello-v6", .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("IPv6 publish failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "v6/topic")
+			t.Equal(msg.PayloadString(), "hello-v6")
+		}
+		.Err(e) => t.Error("IPv6 receive failed: " + e.ToString())
+	}
+	match client.Disconnect() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("IPv6 disconnect failed: " + e.ToString())
+	}
+	_ = serverTask.Join()
+}
+
+@Test
+fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed cert generation failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match ListenV4(0 as U16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				return false
+			}
+		}
+		var transport = Transport.Tls(conn)
+		ServeMockBroker(var transport, MockBrokerConfig.Open())
+		true
+	}
+	var opts = Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.clientId = "tls-e2e"
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 15000
+	opts.writeTimeoutMs = 15000
+	var client = match Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = serverTask.Join()
+			t.Fail("TLS connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	t.Assert(client.IsTls(), "TLS client must report IsTls()")
+	match client.ConnAck() {
+		.Some(ca) => t.Equal(ca.returnCode as I64, 0)
+		.None => t.Error("expected TLS ConnAck metadata")
+	}
+	match client.Ping() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("TLS ping failed: " + e.ToString())
+	}
+	let granted0 = client.Subscribe("tls/qos0", .AtMostOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted0 as I64, 0)
+	let granted1 = client.Subscribe("tls/qos1", .AtLeastOnce).Ok() ?? 0x80 as U8
+	t.Equal(granted1 as I64, 1)
+	match client.PublishString("tls/qos0", "hello-tls-qos0", .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("TLS publish qos0 failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "tls/qos0")
+			t.Equal(msg.PayloadString(), "hello-tls-qos0")
+			t.Equal(msg.qos.ToU8() as I64, 0)
+		}
+		.Err(e) => t.Error("TLS receive qos0 failed: " + e.ToString())
+	}
+	match client.PublishString("tls/qos1", "hello-tls-qos1", .AtLeastOnce, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("TLS publish qos1 failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Equal(msg.topic, "tls/qos1")
+			t.Equal(msg.PayloadString(), "hello-tls-qos1")
+			t.Equal(msg.qos.ToU8() as I64, 1)
+			t.Assert(msg.retain)
+		}
+		.Err(e) => t.Error("TLS receive qos1 failed: " + e.ToString())
+	}
+	// Multi-record TLS application data roundtrip.
+	let bigPayload = RepeatForTest("tls-payload-", 2048)
+	match client.PublishString("tls/qos1", bigPayload, .AtLeastOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("TLS big publish failed: " + e.ToString())
+	}
+	match client.NextMessage() {
+		.Ok(msg) => {
+			t.Assert(msg.PayloadString() == bigPayload, "TLS large payload mismatch")
+			t.Equal(msg.PayloadString().Len(), bigPayload.Len())
+		}
+		.Err(e) => t.Error("TLS big receive failed: " + e.ToString())
+	}
+	match client.Disconnect() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("TLS disconnect failed: " + e.ToString())
+	}
+	t.Assert(serverTask.Join(), "TLS loopback mock broker failed")
+}
+
+@Test
+fun TestClientTlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed cert generation failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	// Case 1: self-signed certificate not present in system roots must be rejected.
+	var listener = match ListenV4(0 as U16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let badCaTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var c = s
+				c.Close()
+				false
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	var badCaOpts = Options.Default()
+	badCaOpts.host = "127.0.0.1"
+	badCaOpts.port = port
+	badCaOpts.tlsEnabled = true
+	badCaOpts.serverName = "localhost"
+	badCaOpts.readTimeoutMs = 5000
+	badCaOpts.writeTimeoutMs = 5000
+	match Client.ConnectWithOptions(badCaOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("untrusted self-signed certificate must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected TLS I/O rejection")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected TLS handshake failure detail")
+		}
+	}
+	listener.Close()
+	_ = badCaTask.Join()
+
+	// Case 2: trusted CA but hostname mismatch must be rejected (no plaintext downgrade).
+	var listener2 = match ListenV4(0 as U16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listen failed: " + e)
+			return
+		}
+	}
+	let port2 = listener2.Port() as I64
+	let mismatchTask = spawn {
+		let tcp = match listener2.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var c = s
+				c.Close()
+				false
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	var mismatchOpts = Options.Default()
+	mismatchOpts.host = "127.0.0.1"
+	mismatchOpts.port = port2
+	mismatchOpts.tlsEnabled = true
+	mismatchOpts.rootCaPem = certPem
+	mismatchOpts.serverName = "wrong-host.example"
+	mismatchOpts.readTimeoutMs = 5000
+	mismatchOpts.writeTimeoutMs = 5000
+	match Client.ConnectWithOptions(mismatchOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("hostname mismatch must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected TLS I/O rejection on hostname mismatch")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected TLS handshake failure detail")
+		}
+	}
+	listener2.Close()
+	_ = mismatchTask.Join()
+
+	// Case 3: tlsEnabled against a plaintext broker must fail handshake, never downgrade.
+	var listener3 = match ListenV4(0 as U16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("plaintext listen failed: " + e)
+			return
+		}
+	}
+	let port3 = listener3.Port() as I64
+	let plaintextTask = spawn {
+		let tcp = match listener3.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var transport = Transport.Plain(tcp)
+		let ack = MustEncodeForTest(.ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), .V311)
+		_ = transport.WriteAll(ack.AsSlice())
+		transport.Close()
+		true
+	}
+	var downgradeOpts = Options.Default()
+	downgradeOpts.host = "127.0.0.1"
+	downgradeOpts.port = port3
+	downgradeOpts.tlsEnabled = true
+	downgradeOpts.rootCaPem = certPem
+	downgradeOpts.serverName = "localhost"
+	downgradeOpts.readTimeoutMs = 5000
+	downgradeOpts.writeTimeoutMs = 5000
+	match Client.ConnectWithOptions(downgradeOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("TLS client must not downgrade to plaintext")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Io, "expected TLS I/O rejection against plaintext broker")
+			t.Assert(e.message.Contains("tls handshake failed"), "expected TLS handshake failure detail")
+		}
+	}
+	listener3.Close()
+	_ = plaintextTask.Join()
 }

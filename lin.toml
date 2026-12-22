@@ -1,10 +1,11 @@
 [package]
 name = "mqtt"
 version = "0.1.1"
+lin = ">=0.20.0"
 entry = "src"
-lin = ">=0.19.1"
-description = "Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP client library built on std.net."
-description_zh = "基于 std.net 的纯 Lin MQTT 3.1.1 与 MQTT 5.0 协议编解码及客户端库。"
+description = "Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP/TLS 1.3 client library built on std.net."
+description_zh = "基于 std.net 的纯 Lin MQTT 3.1.1 与 MQTT 5.0 协议编解码及 TCP/TLS 1.3 客户端库。"
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/tls" = ">=0.1.9"

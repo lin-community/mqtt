@@ -1,0 +1,127 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+
+fun BenchPayloadBytes(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i = 0
+	for i < size {
+		out.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchPublishPacket1KB() -> PublishPacket {
+	let payload = BenchPayloadBytes(1024)
+	PublishPacket{
+		dup: false
+		qos: .AtLeastOnce
+		retain: false
+		topic: "bench/mqtt/topic"
+		packetId: 1 as U16
+		payload: payload
+		properties: []
+	}
+}
+
+@Bench
+fun BenchEncodePublish1KB(b: ^testing.Bench) {
+	let pkt = Packet.Publish(BenchPublishPacket1KB())
+	let wire = MustBenchEncode(pkt)
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match EncodePacket(pkt, .V311) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchDecodePublish1KB(b: ^testing.Bench) {
+	let pkt = Packet.Publish(BenchPublishPacket1KB())
+	let wire = MustBenchEncode(pkt)
+	let dec = box Decoder.New(.V311)
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		(*dec).Reset()
+		(*dec).Feed(wire)
+		match (*dec).DecodeNext() {
+			.Ok(opt) => match opt {
+				.Some(.Publish(p)) => b.Keep(p.payload.Len())
+				_ => b.Keep(0)
+			}
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+fun MustBenchEncode(pkt: Packet) -> List[U8] {
+	match EncodePacket(pkt, .V311) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+}
+
+@Bench
+fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+		.Ok(l) => l
+		.Err(_) => panic "bench: listen failed"
+	}
+	let port = listener.Port()
+	let payload = BenchPayloadBytes(1024)
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var tr = Transport.Plain(tcp)
+		defer {
+			tr.Close()
+		}
+		let echo: List[U8] = []
+		for true {
+			echo.Clear()
+			let n = match tr.ReadInto(echo, 4096) {
+				.Ok(got) => got
+				.Err(_) => return false
+			}
+			if n == 0 { return true }
+			match tr.WriteAll(echo.AsSlice()) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+	let clientTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(c) => c
+		.Err(_) => panic "bench: connect failed"
+	}
+	var tr = Transport.Plain(clientTcp)
+	let readBuf: List[U8] = List[U8].WithCapacity(2048)
+	b.SetBytes(2048)
+	b.Iter(() => {
+		match tr.WriteAll(payload.AsSlice()) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(false)
+		}
+		readBuf.Clear()
+		var got: I64 = 0
+		for got < 1024 {
+			let n = match tr.ReadInto(readBuf, 1024 - got) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n == 0 { break }
+			got += n
+		}
+		b.Keep(got)
+	})
+	tr.Close()
+	listener.Close()
+	_ = serverTask.Join()
+}

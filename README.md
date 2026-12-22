@@ -1,8 +1,8 @@
 # mqtt
 
-Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP client library built on `std.net`.
+Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP/TLS 1.3 client library built on `std.net` and `lin-community/tls`.
 
-基于 `std.net` 的纯 [Lin](https://github.com/linlang-dev/lin) MQTT 3.1.1 与 MQTT 5.0 协议编解码及 TCP 客户端库。
+基于 `std.net` 与 `lin-community/tls` 的纯 [Lin](https://github.com/linlang-dev/lin) MQTT 3.1.1 与 MQTT 5.0 协议编解码及 TCP/TLS 1.3 客户端库。
 
 ---
 
@@ -16,11 +16,14 @@ Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP client library built on `s
 - **MQTT 3.1.1 & Basic MQTT 5.0 Support / 支持 MQTT 3.1.1 与基础 MQTT 5.0**
   - Clean Session / Clean Start, Keep Alive, Last Will and Testament (`WillMessage`), Username/Password auth, and MQTT 5.0 properties & reason codes.
   - QoS 0 (`AtMostOnce`) and QoS 1 (`AtLeastOnce`) with automatic Packet Identifier allocation (`1..=65535`) and `PUBACK` handling.
-- **TCP Client over `std.net` / 基于 `std.net` 的 TCP 客户端**
-  - `Connect`, `ConnectWithOptions`, `Publish`, `PublishString`, `PublishWithProperties`, `Subscribe`, `SubscribeMany`, `Unsubscribe`, `UnsubscribeMany`, `Ping`, `ReadPacket`, `NextMessage`, `Disconnect`, `Close`.
+- **TCP & TLS 1.3 Client over `std.net` / 基于 `std.net` 的 TCP 与 TLS 1.3 客户端**
+  - `Connect`, `ConnectWithOptions`, `FromStream`, `FromTransport`, `Publish`, `PublishString`, `PublishWithProperties`, `Subscribe`, `SubscribeMany`, `Unsubscribe`, `UnsubscribeMany`, `Ping`, `ReadPacket`, `NextMessage`, `Disconnect`, `Close`.
   - Queues interleaved incoming packets while awaiting `PUBACK` / `SUBACK` / `UNSUBACK` / `PINGRESP`.
-- **Zero External Dependencies / 零外部依赖**
-  - Pure Lin standard library only; full offline test suite including an in-process local TCP mock MQTT broker.
+  - Unified `Transport` (`Plain(net.TcpStream)` / `Tls(tls.TlsStream)`) with append-style zero-copy reads, head-offset buffer compaction and `io.WriteAll` writes.
+  - TLS 1.3 (`tlsEnabled = true`) verifies the server certificate chain and hostname by default; handshake or verification failures are rejected and never downgrade to plaintext. Supports custom `rootCaPem` and `serverName`.
+  - IPv4 and IPv6 (`::1`) loopback support.
+- **Pure Lin Ecosystem / 纯 Lin 生态**
+  - Pure Lin only (`std.net` + pure-Lin `lin-community/tls`); full offline test suite including in-process local TCP and TLS 1.3 mock MQTT brokers.
 
 ---
 
@@ -93,6 +96,25 @@ pub fun ConnectV5() -> mqtt.Client ! mqtt.MqttError {
 }
 ```
 
+### TLS 1.3 (`mqtts`) / TLS 1.3 加密连接
+
+```lin
+import mqtt
+
+pub fun ConnectTls(caPem: String) -> mqtt.Client ! mqtt.MqttError {
+	var opts = mqtt.Options.Default()
+	opts.host = "broker.example.com"
+	opts.port = 8883
+	opts.clientId = "lin-tls-client"
+	opts.tlsEnabled = true
+	opts.serverName = "broker.example.com" // optional; defaults to opts.host
+	opts.rootCaPem = caPem // optional custom CA bundle; system roots used when empty
+	opts.readTimeoutMs = 10000
+	opts.writeTimeoutMs = 10000
+	mqtt.Client.ConnectWithOptions(opts)
+}
+```
+
 ### Standalone Streaming Codec / 独立流式编解码器
 
 ```lin
@@ -116,9 +138,12 @@ pub fun RoundTrip() -> Unit ! mqtt.MqttError {
 ## Development / 开发与测试
 
 ```bash
+lin fetch .
 lin fmt --check .
 lin check --deny-warnings .
-lin test --no-cache -v .
+lin test --no-cache .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
 ```
 
 ## License / 许可证

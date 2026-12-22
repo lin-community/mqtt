@@ -2,6 +2,8 @@
 //!
 //! This module is completely decoupled from `std.net` and works on all Lin targets.
 
+import std.io
+
 /// Maximum value representable by an MQTT Variable Byte Integer (268,435,455).
 pub const MAX_VAR_INT: I64 = 268435455
 
@@ -1121,6 +1123,32 @@ def Decoder {
 	pub fun Feed(var self, data: List[U8]) {
 		if data.Len() == 0 { return }
 		self.buf.AppendAll(data)
+	}
+
+	/// Reads up to `max` bytes from `r` directly into the persistent decoder buffer
+	/// (append-style zero-copy read with head-offset compaction via `DecodeNext`).
+	///
+	/// Returns the number of bytes appended; `.Ok(0)` signals EOF. `Interrupted`
+	/// reads are retried automatically and all other I/O errors map to `MqttError.Io`.
+	pub fun ReadMore[R](var self, var r: R, max: I64) -> I64 ! MqttError where R: io.Reader {
+		if max < 0 { return .Err(MqttError.InvalidArgument("negative read limit")) }
+		if max == 0 { return .Ok(0) }
+		for true {
+			let before = self.buf.Len()
+			match r.Read(self.buf, max) {
+				.Ok(n) => {
+					if n < 0 || n > max || self.buf.Len() < before {
+						return .Err(MqttError.Io("reader returned invalid byte count"))
+					}
+					return .Ok(n)
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted { continue }
+					return .Err(MqttError.Io(e.ToString()))
+				}
+			}
+		}
+		.Ok(0)
 	}
 
 	/// Appends the raw bytes of `s` to the internal decode buffer.
