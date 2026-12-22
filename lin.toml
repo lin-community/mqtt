@@ -1,6 +1,7 @@
 [package]
 name = "mqtt"
-version = "0.1.0"
+version = "0.1.1"
+lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP client library built on std.net."
 description_zh = "基于 std.net 的纯 Lin MQTT 3.1.1 与 MQTT 5.0 协议编解码及客户端库。"

@@ -3,6 +3,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
+import std.time
 
 pub struct Options {
 	pub host: String
@@ -78,19 +79,22 @@ def Client {
 		if opts.port <= 0 || opts.port > 65535 {
 			return .Err(MqttError.InvalidArgument("invalid port: ${opts.port}"))
 		}
-		let ip = match net.ResolveHost(opts.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e))
+		let addrs = match net.Resolve(opts.host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e.ToString()))
 		}
-		var stream = match net.TcpStream.Connect(ip, opts.port) {
+		if addrs.Len() == 0 {
+			return .Err(MqttError.Io("resolve host failed: no addresses returned"))
+		}
+		var stream = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], opts.port as U16)) {
 			.Ok(s) => s
-			.Err(e) => return .Err(MqttError.Io("connect failed: " + e))
+			.Err(e) => return .Err(MqttError.Io("connect failed: " + e.ToString()))
 		}
 		if opts.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(opts.readTimeoutMs)
+			stream.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
 		}
 		if opts.writeTimeoutMs > 0 {
-			stream.SetWriteTimeoutMs(opts.writeTimeoutMs)
+			stream.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
 		}
 
 		var client = Client{
@@ -123,7 +127,6 @@ def Client {
 		}
 
 		let reply = match client.ReadRawPacket() {
-
 			.Ok(p) => p
 			.Err(e) => {
 				client.Close()
@@ -182,13 +185,13 @@ def Client {
 	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.stream.SetReadTimeoutMs(ms)
+		self.stream.SetReadTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.stream.SetWriteTimeoutMs(ms)
+		self.stream.SetWriteTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Allocates the next non-zero MQTT Packet Identifier (`1..=65535`, wrapping around).
@@ -202,17 +205,15 @@ def Client {
 
 	fun SendAll(var self, data: List[U8]) -> Unit ! MqttError {
 		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
-		let payload = BytesToString(data)
 		var pos = 0
-		let total = payload.Len()
+		let total = data.Len()
 		for pos < total {
-			let chunk = if pos == 0 { payload } else { payload.Slice(pos, total) }
-			match self.stream.Send(chunk) {
+			match self.stream.Write(data[pos..total]) {
 				.Ok(n) => {
 					if n <= 0 { return .Err(MqttError.Io("socket wrote 0 bytes")) }
 					pos += n
 				}
-				.Err(e) => return .Err(MqttError.Io(e))
+				.Err(e) => return .Err(MqttError.Io(e.ToString()))
 			}
 		}
 		.Ok(.())
@@ -231,14 +232,13 @@ def Client {
 			if let .Some(pkt) = try self.decoder.DecodeNext() {
 				return .Ok(pkt)
 			}
-			match self.stream.Recv(4096) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 {
-						return .Err(MqttError.Incomplete("unexpected EOF from broker"))
-					}
-					self.decoder.FeedString(chunk)
+			let buf: List[U8] = []
+			match self.stream.Read(buf, 4096) {
+				.Ok(n) => {
+					if n == 0 { return .Err(MqttError.Incomplete("unexpected EOF from broker")) }
+					self.decoder.Feed(buf)
 				}
-				.Err(e) => return .Err(MqttError.Io(e))
+				.Err(e) => return .Err(MqttError.Io(e.ToString()))
 			}
 		}
 		.Err(MqttError.Incomplete("unexpected EOF from broker"))
