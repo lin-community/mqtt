@@ -1,9 +1,10 @@
-//! Pure-Lin MQTT 3.1.1 and MQTT 5.0 TCP client built on `std.net`.
+//! Pure-Lin MQTT 3.1.1 and MQTT 5.0 TCP/TLS client built on `std.net` and `lin-community/tls`.
 
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
 import std.time
+import tls
 
 pub struct Options {
 	pub host: String
@@ -18,12 +19,18 @@ pub struct Options {
 	pub properties: List[Property]
 	pub readTimeoutMs: I64
 	pub writeTimeoutMs: I64
+	/// Enables TLS 1.3 via `tls.TlsClient.Handshake` when `true`. Defaults to `false` for compatibility.
+	pub tlsEnabled: Bool = false
+	/// Optional PEM-encoded custom root CA bundle; empty uses system/default trust roots.
+	pub rootCaPem: String = ""
+	/// Optional SNI and certificate-verification hostname override; empty uses `host`.
+	pub serverName: String = ""
 }
 
 def Options {
 	/// Connection options for `Client.ConnectWithOptions`.
 
-	/// Returns default MQTT 3.1.1 connection options (`127.0.0.1:1883`, clean session, 60s keep-alive).
+	/// Returns default MQTT 3.1.1 connection options (`127.0.0.1:1883`, clean session, 60s keep-alive, plaintext).
 	pub fun Default() -> Options {
 		Options{
 			host: "127.0.0.1"
@@ -38,6 +45,9 @@ def Options {
 			properties: []
 			readTimeoutMs: 0
 			writeTimeoutMs: 0
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
 		}
 	}
 
@@ -50,17 +60,86 @@ def Options {
 }
 
 pub struct Client {
-	stream: net.TcpStream
+	transport: Transport
 	decoder: Decoder
 	protocol: ProtocolVersion
 	nextPacketId: U16
 	closed: Bool
 	connAck: ?ConnAckPacket
 	pending: List[Packet]
+	pendingHead: I64
+}
+
+fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! MqttError {
+	let addrs = match net.Resolve(opts.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(MqttError.Io("resolve host failed: no addresses returned"))
+	}
+	let connectTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
+	let connectOpts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(connectTimeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, opts.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				var tcp = s
+				if opts.readTimeoutMs > 0 {
+					tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+				}
+				if opts.writeTimeoutMs > 0 {
+					tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+				}
+				return .Ok(tcp)
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(MqttError.Io("connect failed: " + lastErr))
+}
+
+fun DialTransport(opts: Options) -> Transport ! MqttError {
+	var tcp = try ConnectPlainTcp(opts)
+	if !opts.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+	// TLS is explicitly requested: any handshake/verification failure must reject
+	// the connection instead of silently downgrading to plaintext.
+	var tlsConfig = tls.TlsClientConfig.Default()
+	tlsConfig.readTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
+	tlsConfig.writeTimeoutMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 30000 }
+	if opts.rootCaPem.Len() > 0 {
+		match tlsConfig.AddRootCaPem(opts.rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => {
+				tcp.Close()
+				return .Err(MqttError.InvalidArgument("invalid root CA PEM: " + e))
+			}
+		}
+	}
+	let verifyName = if opts.serverName.Len() > 0 { opts.serverName } else { opts.host }
+	if verifyName.Len() == 0 {
+		tcp.Close()
+		return .Err(MqttError.InvalidArgument("tls server name must not be empty"))
+	}
+	tlsConfig.serverName = verifyName
+	match tls.TlsClient.Handshake(tcp, verifyName, tlsConfig) {
+		.Ok(stream) => .Ok(Transport.Tls(stream))
+		.Err(e) => {
+			tcp.Close()
+			.Err(MqttError.Io("tls handshake failed: " + e))
+		}
+	}
 }
 
 def Client {
-	/// Pure-Lin MQTT TCP client supporting MQTT 3.1.1 and MQTT 5.0 (QoS 0 and QoS 1).
+	/// Pure-Lin MQTT TCP/TLS client supporting MQTT 3.1.1 and MQTT 5.0 (QoS 0 and QoS 1).
 	///
 	/// Call `Disconnect()` or `Close()` (e.g. `defer { client.Close() }`) when finished.
 
@@ -73,38 +152,23 @@ def Client {
 		Client.ConnectWithOptions(opts)
 	}
 
-	/// Connects to an MQTT broker using full `Options` (protocol version, auth, will, timeouts, properties).
+	/// Connects to an MQTT broker using full `Options` (protocol version, auth, will, timeouts, properties, TLS).
 
 	pub fun ConnectWithOptions(opts: Options) -> Client ! MqttError {
 		if opts.port <= 0 || opts.port > 65535 {
 			return .Err(MqttError.InvalidArgument("invalid port: ${opts.port}"))
 		}
-		let addrs = match net.Resolve(opts.host) {
-			.Ok(list) => list
-			.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e.ToString()))
-		}
-		if addrs.Len() == 0 {
-			return .Err(MqttError.Io("resolve host failed: no addresses returned"))
-		}
-		var stream = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], opts.port as U16)) {
-			.Ok(s) => s
-			.Err(e) => return .Err(MqttError.Io("connect failed: " + e.ToString()))
-		}
-		if opts.readTimeoutMs > 0 {
-			stream.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
-		}
-		if opts.writeTimeoutMs > 0 {
-			stream.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
-		}
+		let transport = try DialTransport(opts)
 
 		var client = Client{
-			stream: stream
+			transport: transport
 			decoder: Decoder.New(opts.protocol)
 			protocol: opts.protocol
 			nextPacketId: 1 as U16
 			closed: false
 			connAck: .None
 			pending: []
+			pendingHead: 0
 		}
 
 		let connectPkt = Packet.Connect(ConnectPacket{
@@ -153,14 +217,21 @@ def Client {
 	/// Wraps an already-connected `std.net.TcpStream` in a `Client` without sending `CONNECT`.
 
 	pub fun FromStream(stream: net.TcpStream, protocol: ProtocolVersion) -> Client {
+		Client.FromTransport(Transport.Plain(stream), protocol)
+	}
+
+	/// Wraps an already-established `Transport` (plaintext or TLS 1.3) in a `Client` without sending `CONNECT`.
+
+	pub fun FromTransport(transport: Transport, protocol: ProtocolVersion) -> Client {
 		Client{
-			stream: stream
+			transport: transport
 			decoder: Decoder.New(protocol)
 			protocol: protocol
 			nextPacketId: 1 as U16
 			closed: false
 			connAck: .None
 			pending: []
+			pendingHead: 0
 		}
 	}
 
@@ -182,16 +253,22 @@ def Client {
 		self.closed
 	}
 
+	/// Returns `true` when this client is carried over an encrypted TLS 1.3 transport.
+
+	pub fun IsTls(self) -> Bool {
+		self.transport.IsTls()
+	}
+
 	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.stream.SetReadTimeout(time.Duration.FromMillis(ms))
+		self.transport.SetReadTimeoutMs(ms)
 	}
 
 	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.stream.SetWriteTimeout(time.Duration.FromMillis(ms))
+		self.transport.SetWriteTimeoutMs(ms)
 	}
 
 	/// Allocates the next non-zero MQTT Packet Identifier (`1..=65535`, wrapping around).
@@ -205,21 +282,39 @@ def Client {
 
 	fun SendAll(var self, data: List[U8]) -> Unit ! MqttError {
 		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
-		var pos = 0
-		let total = data.Len()
-		for pos < total {
-			match self.stream.Write(data[pos..total]) {
-				.Ok(n) => {
-					if n <= 0 { return .Err(MqttError.Io("socket wrote 0 bytes")) }
-					pos += n
-				}
-				.Err(e) => return .Err(MqttError.Io(e.ToString()))
-			}
+		match self.transport.WriteAll(data.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MqttError.Io(e.ToString()))
 		}
-		.Ok(.())
 	}
 
-	/// Encodes and sends `pkt` over the TCP connection.
+	fun EnqueuePending(var self, pkt: Packet) {
+		self.pending.Push(pkt)
+	}
+
+	fun PopPending(var self) -> ?Packet {
+		let len = self.pending.Len()
+		if self.pendingHead >= len {
+			self.pending.Clear()
+			self.pendingHead = 0
+			return .None
+		}
+		let pkt = self.pending[self.pendingHead]
+		self.pendingHead += 1
+		let remaining = len - self.pendingHead
+		if remaining == 0 {
+			self.pending.Clear()
+			self.pendingHead = 0
+		} else if self.pendingHead >= 64 && self.pendingHead >= remaining {
+			let rest: List[Packet] = List[Packet].WithCapacity(remaining)
+			rest.AppendSlice(self.pending[self.pendingHead..len])
+			self.pending = rest
+			self.pendingHead = 0
+		}
+		.Some(pkt)
+	}
+
+	/// Encodes and sends `pkt` over the connection.
 
 	pub fun SendPacket(var self, pkt: Packet) -> Unit ! MqttError {
 		let wire = try EncodePacket(pkt, self.protocol)
@@ -232,13 +327,11 @@ def Client {
 			if let .Some(pkt) = try self.decoder.DecodeNext() {
 				return .Ok(pkt)
 			}
-			let buf: List[U8] = []
-			match self.stream.Read(buf, 4096) {
+			match self.decoder.ReadMore[Transport](var self.transport, 4096) {
 				.Ok(n) => {
 					if n == 0 { return .Err(MqttError.Incomplete("unexpected EOF from broker")) }
-					self.decoder.Feed(buf)
 				}
-				.Err(e) => return .Err(MqttError.Io(e.ToString()))
+				.Err(e) => return .Err(e)
 			}
 		}
 		.Err(MqttError.Incomplete("unexpected EOF from broker"))
@@ -247,16 +340,8 @@ def Client {
 	/// Reads the next incoming MQTT packet, returning any queued interleaved packets first.
 
 	pub fun ReadPacket(var self) -> Packet ! MqttError {
-		if self.pending.Len() > 0 {
-			let first = self.pending[0]
-			let rest: List[Packet] = []
-			var i = 1
-			for i < self.pending.Len() {
-				rest.Push(self.pending[i])
-				i += 1
-			}
-			self.pending = rest
-			return .Ok(first)
+		if let .Some(pkt) = self.PopPending() {
+			return .Ok(pkt)
 		}
 		self.ReadRawPacket()
 	}
@@ -306,10 +391,10 @@ def Client {
 								}
 								return .Ok(.())
 							}
-							self.pending.Push(.PubAck(pa))
+							self.EnqueuePending(.PubAck(pa))
 						}
 						other => {
-							self.pending.Push(other)
+							self.EnqueuePending(other)
 						}
 					}
 				}
@@ -341,10 +426,10 @@ def Client {
 			match incoming {
 				.SubAck(sa) => {
 					if sa.packetId == pktId { return .Ok(sa.returnCodes) }
-					self.pending.Push(.SubAck(sa))
+					self.EnqueuePending(.SubAck(sa))
 				}
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}
@@ -370,10 +455,10 @@ def Client {
 			match incoming {
 				.UnsubAck(ua) => {
 					if ua.packetId == pktId { return .Ok(.()) }
-					self.pending.Push(.UnsubAck(ua))
+					self.EnqueuePending(.UnsubAck(ua))
 				}
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}
@@ -389,7 +474,7 @@ def Client {
 			match incoming {
 				.PingResp => return .Ok(.())
 				other => {
-					self.pending.Push(other)
+					self.EnqueuePending(other)
 				}
 			}
 		}
@@ -429,7 +514,7 @@ def Client {
 		.Err(MqttError.Incomplete("unexpected EOF waiting for PUBLISH"))
 	}
 
-	/// Sends a normal `DISCONNECT` packet and closes the underlying TCP stream.
+	/// Sends a normal `DISCONNECT` packet and closes the underlying transport.
 
 	pub fun Disconnect(var self) -> Unit ! MqttError {
 		self.DisconnectWithReason(0 as U8, [])
@@ -444,11 +529,11 @@ def Client {
 		res
 	}
 
-	/// Closes the underlying TCP connection without sending a `DISCONNECT` packet.
+	/// Closes the underlying TCP or TLS connection without sending a `DISCONNECT` packet.
 
 	pub fun Close(var self) {
 		if !self.closed {
-			self.stream.Close()
+			self.transport.Close()
 			self.closed = true
 		}
 	}
