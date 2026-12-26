@@ -391,22 +391,15 @@ def Packet {
 
 /// Converts a `String` into a `List[U8]` of its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	let n = s.Len()
+	if n == 0 { return [] }
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
 	out
 }
 
 /// Converts a `List[U8]` into a raw byte `String`.
 pub fun BytesToString(data: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < data.Len() {
-		sb.AppendByte(data[i])
-		i += 1
-	}
-	sb.Build()
+	if data.Len() == 0 { return "" }
+	String.FromBytes(data)
 }
