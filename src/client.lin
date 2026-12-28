@@ -78,8 +78,12 @@ fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! MqttError {
 	if addrs.Len() == 0 {
 		return .Err(MqttError.Io("resolve host failed: no addresses returned"))
 	}
-	let connectTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
-	let connectOpts = net.ConnectOptions{
+	let connectTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	let connectOpts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(connectTimeoutMs)
 		noDelay: true
 		keepAlive: false
@@ -108,12 +112,22 @@ fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! MqttError {
 
 fun DialTransport(opts: Options) -> Transport ! MqttError {
 	var tcp = try ConnectPlainTcp(opts)
-	if !opts.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+	if !opts.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
 	// TLS is explicitly requested: any handshake/verification failure must reject
 	// the connection instead of silently downgrading to plaintext.
 	var tlsConfig = tls.TlsClientConfig.Default()
-	tlsConfig.readTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
-	tlsConfig.writeTimeoutMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 30000 }
+	tlsConfig.readTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	tlsConfig.writeTimeoutMs = if opts.writeTimeoutMs > 0 {
+		opts.writeTimeoutMs
+	} else {
+		30000
+	}
 	if opts.rootCaPem.Len() > 0 {
 		match tlsConfig.AddRootCaPem(opts.rootCaPem) {
 			.Ok(_) => {}
@@ -123,7 +137,11 @@ fun DialTransport(opts: Options) -> Transport ! MqttError {
 			}
 		}
 	}
-	let verifyName = if opts.serverName.Len() > 0 { opts.serverName } else { opts.host }
+	let verifyName = if opts.serverName.Len() > 0 {
+		opts.serverName
+	} else {
+		opts.host
+	}
 	if verifyName.Len() == 0 {
 		tcp.Close()
 		return .Err(MqttError.InvalidArgument("tls server name must not be empty"))
@@ -202,7 +220,10 @@ def Client {
 			.ConnAck(ca) => {
 				if ca.returnCode != 0 as U8 {
 					client.Close()
-					return .Err(MqttError.ConnectionRefused(ca.returnCode, "broker refused connection with code ${ca.returnCode as I64}"))
+					return .Err(MqttError.ConnectionRefused(
+						ca.returnCode,
+						"broker refused connection with code ${ca.returnCode as I64}",
+					))
 				}
 				client.connAck = .Some(ca)
 				.Ok(client)
@@ -281,7 +302,9 @@ def Client {
 	}
 
 	fun SendAll(var self, data: List[U8]) -> Unit ! MqttError {
-		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(MqttError.Closed("connection is closed"))
+		}
 		match self.transport.WriteAll(data.AsSlice()) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MqttError.Io(e.ToString()))
@@ -322,14 +345,18 @@ def Client {
 	}
 
 	fun ReadRawPacket(var self) -> Packet ! MqttError {
-		if self.closed { return .Err(MqttError.Closed("connection is closed")) }
+		if self.closed {
+			return .Err(MqttError.Closed("connection is closed"))
+		}
 		for true {
 			if let .Some(pkt) = try self.decoder.DecodeNext() {
 				return .Ok(pkt)
 			}
 			match self.decoder.ReadMore[Transport](var self.transport, 4096) {
 				.Ok(n) => {
-					if n == 0 { return .Err(MqttError.Incomplete("unexpected EOF from broker")) }
+					if n == 0 {
+						return .Err(MqttError.Incomplete("unexpected EOF from broker"))
+					}
 				}
 				.Err(e) => return .Err(e)
 			}
@@ -362,7 +389,14 @@ def Client {
 
 	/// Publishes a binary payload to `topic` with MQTT 5.0 properties.
 
-	pub fun PublishWithProperties(var self, topic: String, payload: List[U8], qos: QoS, retain: Bool, properties: List[Property]) -> Unit ! MqttError {
+	pub fun PublishWithProperties(
+		var self,
+		topic: String,
+		payload: List[U8],
+		qos: QoS,
+		retain: Bool,
+		properties: List[Property],
+	) -> Unit ! MqttError {
 		let pktId: U16 = match qos {
 			.AtMostOnce => 0 as U16
 			.AtLeastOnce => self.NextPacketId()
@@ -387,7 +421,11 @@ def Client {
 						.PubAck(pa) => {
 							if pa.packetId == pktId {
 								if self.protocol.IsV5() && pa.reasonCode as I64 >= 0x80 {
-									return .Err(MqttError.New(.Protocol, pa.reasonCode, "PUBACK rejected with reason code ${pa.reasonCode as I64}"))
+									return .Err(MqttError.New(
+										.Protocol,
+										pa.reasonCode,
+										"PUBACK rejected with reason code ${pa.reasonCode as I64}",
+									))
 								}
 								return .Ok(.())
 							}
@@ -425,7 +463,9 @@ def Client {
 			let incoming = try self.ReadRawPacket()
 			match incoming {
 				.SubAck(sa) => {
-					if sa.packetId == pktId { return .Ok(sa.returnCodes) }
+					if sa.packetId == pktId {
+						return .Ok(sa.returnCodes)
+					}
 					self.EnqueuePending(.SubAck(sa))
 				}
 				other => {
@@ -454,7 +494,9 @@ def Client {
 			let incoming = try self.ReadRawPacket()
 			match incoming {
 				.UnsubAck(ua) => {
-					if ua.packetId == pktId { return .Ok(.()) }
+					if ua.packetId == pktId {
+						return .Ok(.())
+					}
 					self.EnqueuePending(.UnsubAck(ua))
 				}
 				other => {
@@ -523,7 +565,9 @@ def Client {
 	/// Sends a `DISCONNECT` packet with an MQTT 5.0 reason code and properties, then closes the stream.
 
 	pub fun DisconnectWithReason(var self, reasonCode: U8, properties: List[Property]) -> Unit ! MqttError {
-		if self.closed { return .Ok(.()) }
+		if self.closed {
+			return .Ok(.())
+		}
 		let res = self.SendPacket(.Disconnect(DisconnectPacket{ reasonCode: reasonCode; properties: properties }))
 		self.Close()
 		res

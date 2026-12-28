@@ -47,7 +47,9 @@ def Transport {
 		if max < 0 {
 			return .Err(io.IoError.New(.InvalidInput, "mqtt: negative read limit"))
 		}
-		if max == 0 { return .Ok(0) }
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(x) => {
 				var s = x
@@ -61,7 +63,9 @@ def Transport {
 				*self = Transport.Tls(t)
 				match res {
 					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .Ok(0) }
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
@@ -73,7 +77,9 @@ def Transport {
 
 	/// Writes all bytes of `data` to the transport using zero-copy `io.WriteAll` for plain TCP.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(x) => {
 				var s = x
@@ -91,7 +97,9 @@ def Transport {
 						}
 						.Err(e) => {
 							*self = Transport.Plain(s)
-							if e.kind == .Interrupted { continue }
+							if e.kind == .Interrupted {
+								continue
+							}
 							return .Err(e)
 						}
 					}

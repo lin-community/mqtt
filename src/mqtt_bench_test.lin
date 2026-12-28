@@ -31,12 +31,12 @@ fun BenchEncodePublish1KB(b: ^testing.Bench) {
 	let pkt = Packet.Publish(BenchPublishPacket1KB())
 	let wire = MustBenchEncode(pkt)
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodePacket(pkt, .V311) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -45,7 +45,7 @@ fun BenchDecodePublish1KB(b: ^testing.Bench) {
 	let wire = MustBenchEncode(pkt)
 	let dec = box Decoder.New(.V311)
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		(*dec).Reset()
 		(*dec).Feed(wire)
 		match (*dec).DecodeNext() {
@@ -55,7 +55,7 @@ fun BenchDecodePublish1KB(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 fun MustBenchEncode(pkt: Packet) -> List[U8] {
@@ -78,7 +78,7 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -89,7 +89,9 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(got) => got
 				.Err(_) => return false
 			}
-			if n == 0 { return true }
+			if n == 0 {
+				return true
+			}
 			match tr.WriteAll(echo.AsSlice()) {
 				.Ok(_) => {}
 				.Err(_) => return false
@@ -101,10 +103,10 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		.Ok(c) => c
 		.Err(_) => panic "bench: connect failed"
 	}
-	var tr = Transport.Plain(clientTcp)
+	let tr = Transport.Plain(clientTcp)
 	let readBuf: List[U8] = List[U8].WithCapacity(2048)
 	b.SetBytes(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		match tr.WriteAll(payload.AsSlice()) {
 			.Ok(_) => {}
 			.Err(_) => b.Keep(false)
@@ -116,11 +118,13 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(v) => v
 				.Err(_) => 0
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			got += n
 		}
 		b.Keep(got)
-	})
+	}
 	tr.Close()
 	listener.Close()
 	_ = serverTask.Join()

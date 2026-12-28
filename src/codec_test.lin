@@ -3,10 +3,14 @@
 import std.testing
 
 fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -163,7 +167,11 @@ fun TestConnectAndConnAckRoundTripV311(t: ^testing.Test) {
 		_ => t.Error("expected Connect packet")
 	}
 
-	let connAckWire = MustEncode(t, .ConnAck(ConnAckPacket{ sessionPresent: true; returnCode: 0 as U8; properties: [] }), .V311)
+	let connAckWire = MustEncode(
+		t,
+		.ConnAck(ConnAckPacket{ sessionPresent: true; returnCode: 0 as U8; properties: [] }),
+		.V311,
+	)
 	t.Assert(BytesEqual(connAckWire, [0x20 as U8, 0x02 as U8, 0x01 as U8, 0x00 as U8]))
 	match MustDecode(t, connAckWire, .V311) {
 		.ConnAck(ca) => {
@@ -178,15 +186,19 @@ fun TestConnectAndConnAckRoundTripV311(t: ^testing.Test) {
 fun TestPublishAndPubAckRoundTripV311(t: ^testing.Test) {
 	// QoS 0 with binary payload containing NUL bytes.
 	let binPayload: List[U8] = [0x00 as U8, 0x01 as U8, 0x7F as U8, 0xFF as U8]
-	let p0Wire = MustEncode(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: true
-		topic: "sensors/temp"
-		packetId: 0 as U16
-		payload: binPayload
-		properties: []
-	}), .V311)
+	let p0Wire = MustEncode(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: true
+			topic: "sensors/temp"
+			packetId: 0 as U16
+			payload: binPayload
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, p0Wire, .V311) {
 		.Publish(p) => {
 			t.Assert(!p.dup)
@@ -206,15 +218,19 @@ fun TestPublishAndPubAckRoundTripV311(t: ^testing.Test) {
 		bigPayload.Push((i & 255) as U8)
 		i += 1
 	}
-	let p1Wire = MustEncode(t, .Publish(PublishPacket{
-		dup: true
-		qos: .AtLeastOnce
-		retain: false
-		topic: "telemetry/bulk"
-		packetId: 42 as U16
-		payload: bigPayload
-		properties: []
-	}), .V311)
+	let p1Wire = MustEncode(
+		t,
+		.Publish(PublishPacket{
+			dup: true
+			qos: .AtLeastOnce
+			retain: false
+			topic: "telemetry/bulk"
+			packetId: 42 as U16
+			payload: bigPayload
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, p1Wire, .V311) {
 		.Publish(p) => {
 			t.Assert(p.dup)
@@ -227,7 +243,11 @@ fun TestPublishAndPubAckRoundTripV311(t: ^testing.Test) {
 		_ => t.Error("expected Publish QoS 1")
 	}
 
-	let ackWire = MustEncode(t, .PubAck(PubAckPacket{ packetId: 42 as U16; reasonCode: 0 as U8; properties: [] }), .V311)
+	let ackWire = MustEncode(
+		t,
+		.PubAck(PubAckPacket{ packetId: 42 as U16; reasonCode: 0 as U8; properties: [] }),
+		.V311,
+	)
 	t.Assert(BytesEqual(ackWire, [0x40 as U8, 0x02 as U8, 0x00 as U8, 0x2A as U8]))
 	match MustDecode(t, ackWire, .V311) {
 		.PubAck(pa) => t.Equal(pa.packetId as I64, 42)
@@ -238,11 +258,15 @@ fun TestPublishAndPubAckRoundTripV311(t: ^testing.Test) {
 @Test
 fun TestSubUnsubPingDisconnectRoundTripV311(t: ^testing.Test) {
 	// SUBSCRIBE
-	let subWire = MustEncode(t, .Subscribe(SubscribePacket{
-		packetId: 7 as U16
-		topics: [TopicFilter.New("home/+/temp", .AtMostOnce), TopicFilter.New("alerts/#", .AtLeastOnce)]
-		properties: []
-	}), .V311)
+	let subWire = MustEncode(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 7 as U16
+			topics: [TopicFilter.New("home/+/temp", .AtMostOnce), TopicFilter.New("alerts/#", .AtLeastOnce)]
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, subWire, .V311) {
 		.Subscribe(s) => {
 			t.Equal(s.packetId as I64, 7)
@@ -256,11 +280,15 @@ fun TestSubUnsubPingDisconnectRoundTripV311(t: ^testing.Test) {
 	}
 
 	// SUBACK
-	let subAckWire = MustEncode(t, .SubAck(SubAckPacket{
-		packetId: 7 as U16
-		returnCodes: [0x00 as U8, 0x01 as U8, 0x80 as U8]
-		properties: []
-	}), .V311)
+	let subAckWire = MustEncode(
+		t,
+		.SubAck(SubAckPacket{
+			packetId: 7 as U16
+			returnCodes: [0x00 as U8, 0x01 as U8, 0x80 as U8]
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, subAckWire, .V311) {
 		.SubAck(sa) => {
 			t.Equal(sa.packetId as I64, 7)
@@ -270,11 +298,15 @@ fun TestSubUnsubPingDisconnectRoundTripV311(t: ^testing.Test) {
 	}
 
 	// UNSUBSCRIBE
-	let unsubWire = MustEncode(t, .Unsubscribe(UnsubscribePacket{
-		packetId: 8 as U16
-		topics: ["home/+/temp", "alerts/#"]
-		properties: []
-	}), .V311)
+	let unsubWire = MustEncode(
+		t,
+		.Unsubscribe(UnsubscribePacket{
+			packetId: 8 as U16
+			topics: ["home/+/temp", "alerts/#"]
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, unsubWire, .V311) {
 		.Unsubscribe(u) => {
 			t.Equal(u.packetId as I64, 8)
@@ -286,7 +318,11 @@ fun TestSubUnsubPingDisconnectRoundTripV311(t: ^testing.Test) {
 	}
 
 	// UNSUBACK
-	let unsubAckWire = MustEncode(t, .UnsubAck(UnsubAckPacket{ packetId: 8 as U16; reasonCodes: []; properties: [] }), .V311)
+	let unsubAckWire = MustEncode(
+		t,
+		.UnsubAck(UnsubAckPacket{ packetId: 8 as U16; reasonCodes: []; properties: [] }),
+		.V311,
+	)
 	t.Assert(BytesEqual(unsubAckWire, [0xB0 as U8, 0x02 as U8, 0x00 as U8, 0x08 as U8]))
 	match MustDecode(t, unsubAckWire, .V311) {
 		.UnsubAck(ua) => t.Equal(ua.packetId as I64, 8)
@@ -327,16 +363,20 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 		retain: false
 		properties: [.FourByteInt(PROP_WILL_DELAY_INTERVAL, 10 as U32)]
 	}
-	let cWire = MustEncode(t, .Connect(ConnectPacket{
-		protocol: .V5
-		clientId: "v5-client"
-		cleanSession: true
-		keepAlive: 30 as U16
-		username: .None
-		password: .Some(StringToBytes("token-only"))
-		will: .Some(will)
-		properties: [Property.SessionExpiryInterval(300 as U32), Property.User("env", "test")]
-	}), .V5)
+	let cWire = MustEncode(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V5
+			clientId: "v5-client"
+			cleanSession: true
+			keepAlive: 30 as U16
+			username: .None
+			password: .Some(StringToBytes("token-only"))
+			will: .Some(will)
+			properties: [Property.SessionExpiryInterval(300 as U32), Property.User("env", "test")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, cWire, .V5) {
 		.Connect(c) => {
 			t.Assert(c.protocol.IsV5())
@@ -352,11 +392,15 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	}
 
 	// CONNACK v5 with properties
-	let caWire = MustEncode(t, .ConnAck(ConnAckPacket{
-		sessionPresent: false
-		returnCode: 0 as U8
-		properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 100 as U16), Property.ReasonString("ok")]
-	}), .V5)
+	let caWire = MustEncode(
+		t,
+		.ConnAck(ConnAckPacket{
+			sessionPresent: false
+			returnCode: 0 as U8
+			properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 100 as U16), Property.ReasonString("ok")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, caWire, .V5) {
 		.ConnAck(ca) => {
 			t.Equal(ca.returnCode as I64, 0)
@@ -366,15 +410,23 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	}
 
 	// PUBLISH v5 with properties
-	let pubWire = MustEncode(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtLeastOnce
-		retain: false
-		topic: "v5/topic"
-		packetId: 11 as U16
-		payload: StringToBytes("hello v5")
-		properties: [Property.ContentType("text/plain"), Property.MessageExpiryInterval(60 as U32), Property.User("k", "v")]
-	}), .V5)
+	let pubWire = MustEncode(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtLeastOnce
+			retain: false
+			topic: "v5/topic"
+			packetId: 11 as U16
+			payload: StringToBytes("hello v5")
+			properties: [
+				Property.ContentType("text/plain"),
+				Property.MessageExpiryInterval(60 as U32),
+				Property.User("k", "v"),
+			]
+		}),
+		.V5,
+	)
 	match MustDecode(t, pubWire, .V5) {
 		.Publish(p) => {
 			t.Equal(p.topic, "v5/topic")
@@ -386,7 +438,11 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	}
 
 	// PUBACK v5 (both compact 2-byte form and reasonCode+properties form)
-	let paCompact = MustEncode(t, .PubAck(PubAckPacket{ packetId: 11 as U16; reasonCode: 0 as U8; properties: [] }), .V5)
+	let paCompact = MustEncode(
+		t,
+		.PubAck(PubAckPacket{ packetId: 11 as U16; reasonCode: 0 as U8; properties: [] }),
+		.V5,
+	)
 	t.Equal(paCompact.Len(), 4)
 	match MustDecode(t, paCompact, .V5) {
 		.PubAck(pa) => {
@@ -395,11 +451,15 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 		}
 		_ => t.Error("expected v5 compact PubAck")
 	}
-	let paFull = MustEncode(t, .PubAck(PubAckPacket{
-		packetId: 12 as U16
-		reasonCode: 0x10 as U8
-		properties: [Property.ReasonString("no subscribers")]
-	}), .V5)
+	let paFull = MustEncode(
+		t,
+		.PubAck(PubAckPacket{
+			packetId: 12 as U16
+			reasonCode: 0x10 as U8
+			properties: [Property.ReasonString("no subscribers")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, paFull, .V5) {
 		.PubAck(pa) => {
 			t.Equal(pa.packetId as I64, 12)
@@ -410,11 +470,15 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	}
 
 	// SUBSCRIBE / SUBACK v5
-	let subWire = MustEncode(t, .Subscribe(SubscribePacket{
-		packetId: 20 as U16
-		topics: [TopicFilter{ filter: "v5/#"; qos: .AtLeastOnce; extraOptions: 0x04 as U8 }]
-		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 99)]
-	}), .V5)
+	let subWire = MustEncode(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 20 as U16
+			topics: [TopicFilter{ filter: "v5/#"; qos: .AtLeastOnce; extraOptions: 0x04 as U8 }]
+			properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 99)]
+		}),
+		.V5,
+	)
 	match MustDecode(t, subWire, .V5) {
 		.Subscribe(s) => {
 			t.Equal(s.packetId as I64, 20)
@@ -423,11 +487,15 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 		}
 		_ => t.Error("expected v5 Subscribe")
 	}
-	let saWire = MustEncode(t, .SubAck(SubAckPacket{
-		packetId: 20 as U16
-		returnCodes: [0x01 as U8]
-		properties: [Property.User("broker", "mock")]
-	}), .V5)
+	let saWire = MustEncode(
+		t,
+		.SubAck(SubAckPacket{
+			packetId: 20 as U16
+			returnCodes: [0x01 as U8]
+			properties: [Property.User("broker", "mock")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, saWire, .V5) {
 		.SubAck(sa) => {
 			t.Equal(sa.packetId as I64, 20)
@@ -438,7 +506,11 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	}
 
 	// UNSUBSCRIBE / UNSUBACK v5
-	let unsubWire = MustEncode(t, .Unsubscribe(UnsubscribePacket{ packetId: 21 as U16; topics: ["v5/#"]; properties: [] }), .V5)
+	let unsubWire = MustEncode(
+		t,
+		.Unsubscribe(UnsubscribePacket{ packetId: 21 as U16; topics: ["v5/#"]; properties: [] }),
+		.V5,
+	)
 	match MustDecode(t, unsubWire, .V5) {
 		.Unsubscribe(u) => {
 			t.Equal(u.packetId as I64, 21)
@@ -446,11 +518,15 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 		}
 		_ => t.Error("expected v5 Unsubscribe")
 	}
-	let uaWire = MustEncode(t, .UnsubAck(UnsubAckPacket{
-		packetId: 21 as U16
-		reasonCodes: [0x00 as U8]
-		properties: [Property.ReasonString("unsubscribed")]
-	}), .V5)
+	let uaWire = MustEncode(
+		t,
+		.UnsubAck(UnsubAckPacket{
+			packetId: 21 as U16
+			reasonCodes: [0x00 as U8]
+			properties: [Property.ReasonString("unsubscribed")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, uaWire, .V5) {
 		.UnsubAck(ua) => {
 			t.Equal(ua.packetId as I64, 21)
@@ -471,10 +547,14 @@ fun TestAllPacketsRoundTripV5(t: ^testing.Test) {
 	})
 
 	// DISCONNECT v5 with reason code and properties
-	let dWire = MustEncode(t, .Disconnect(DisconnectPacket{
-		reasonCode: 0x04 as U8
-		properties: [Property.ReasonString("disconnect with will")]
-	}), .V5)
+	let dWire = MustEncode(
+		t,
+		.Disconnect(DisconnectPacket{
+			reasonCode: 0x04 as U8
+			properties: [Property.ReasonString("disconnect with will")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, dWire, .V5) {
 		.Disconnect(d) => {
 			t.Equal(d.reasonCode as I64, 0x04)
@@ -554,7 +634,11 @@ fun TestMalformedPacketsRejected(t: ^testing.Test) {
 	ExpectDecodeErr(t, [0xF0 as U8, 0x00 as U8], .V311)
 
 	// Invalid fixed header flags
-	ExpectDecodeErr(t, [0x80 as U8, 0x05 as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8], .V311)
+	ExpectDecodeErr(
+		t,
+		[0x80 as U8, 0x05 as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8],
+		.V311,
+	)
 	ExpectDecodeErr(t, [0xA0 as U8, 0x04 as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x01 as U8, b'a'], .V311)
 	ExpectDecodeErr(t, [0xC1 as U8, 0x00 as U8], .V311)
 	ExpectDecodeErr(t, [0xC0 as U8, 0x01 as U8, 0x00 as U8], .V311)
@@ -570,18 +654,36 @@ fun TestMalformedPacketsRejected(t: ^testing.Test) {
 	ExpectDecodeErr(t, [0x32 as U8, 0x05 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8, 0x00 as U8], .V311)
 
 	// CONNECT with wrong protocol name / reserved flag bit 0 set / password without username in 3.1.1
-	ExpectDecodeErr(t, [0x10 as U8, 0x0A as U8, 0x00 as U8, 0x04 as U8, b'B', b'A', b'D', b'!', 0x04 as U8, 0x02 as U8, 0x00 as U8, 0x3C as U8], .V311)
-	ExpectDecodeErr(t, [0x10 as U8, 0x0C as U8, 0x00 as U8, 0x04 as U8, b'M', b'Q', b'T', b'T', 0x04 as U8, 0x01 as U8, 0x00 as U8, 0x3C as U8, 0x00 as U8, 0x00 as U8], .V311)
-	ExpectEncodeErr(t, .Connect(ConnectPacket{
-		protocol: .V311
-		clientId: "c1"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .Some(StringToBytes("pw"))
-		will: .None
-		properties: []
-	}), .V311)
+	ExpectDecodeErr(
+		t,
+		[
+			0x10 as U8, 0x0A as U8, 0x00 as U8, 0x04 as U8, b'B', b'A', b'D', b'!', 0x04 as U8,
+			0x02 as U8, 0x00 as U8, 0x3C as U8,
+		],
+		.V311,
+	)
+	ExpectDecodeErr(
+		t,
+		[
+			0x10 as U8, 0x0C as U8, 0x00 as U8, 0x04 as U8, b'M', b'Q', b'T', b'T', 0x04 as U8,
+			0x01 as U8, 0x00 as U8, 0x3C as U8, 0x00 as U8, 0x00 as U8,
+		],
+		.V311,
+	)
+	ExpectEncodeErr(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V311
+			clientId: "c1"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .Some(StringToBytes("pw"))
+			will: .None
+			properties: []
+		}),
+		.V311,
+	)
 
 	// UTF-8 string containing NUL byte
 	ExpectEncodeErr(t, .Publish(PublishPacket.FromString("bad\0topic", "x", .AtMostOnce, false, 0 as U16)), .V311)
@@ -624,43 +726,74 @@ fun TestTopicUtf8AndFilterValidation(t: ^testing.Test) {
 	ExpectEncodeErr(t, .Publish(PublishPacket.FromString("a/#", "x", .AtMostOnce, false, 0 as U16)), .V311)
 	ExpectDecodeErr(t, [0x30 as U8, 0x06 as U8, 0x00 as U8, 0x04 as U8, b'a', b'/', b'+', b'b'], .V311)
 	let badWill = WillMessage.FromString("will/+", "x", .AtMostOnce, false)
-	ExpectEncodeErr(t, .Connect(ConnectPacket{
-		protocol: .V311
-		clientId: "c"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .None
-		will: .Some(badWill)
-		properties: []
-	}), .V311)
+	ExpectEncodeErr(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V311
+			clientId: "c"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .Some(badWill)
+			properties: []
+		}),
+		.V311,
+	)
 
 	// SUBSCRIBE and UNSUBSCRIBE filter validation.
-	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
-		packetId: 1 as U16
-		topics: [TopicFilter.New("a/#/b", .AtMostOnce)]
-		properties: []
-	}), .V311)
-	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
-		packetId: 1 as U16
-		topics: [TopicFilter.New("a+", .AtMostOnce)]
-		properties: []
-	}), .V311)
-	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
-		packetId: 1 as U16
-		topics: [TopicFilter.New("a/#x", .AtMostOnce)]
-		properties: []
-	}), .V311)
+	ExpectEncodeErr(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New("a/#/b", .AtMostOnce)]
+			properties: []
+		}),
+		.V311,
+	)
+	ExpectEncodeErr(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New("a+", .AtMostOnce)]
+			properties: []
+		}),
+		.V311,
+	)
+	ExpectEncodeErr(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New("a/#x", .AtMostOnce)]
+			properties: []
+		}),
+		.V311,
+	)
 	ExpectEncodeErr(t, .Unsubscribe(UnsubscribePacket{ packetId: 1 as U16; topics: ["a/#/b"]; properties: [] }), .V311)
 	// Decode rejects invalid SUBSCRIBE filter "a/#/b".
-	ExpectDecodeErr(t, [0x82 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x05 as U8, b'a', b'/', b'#', b'/', b'b', 0x00 as U8], .V311)
+	ExpectDecodeErr(
+		t,
+		[
+			0x82 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x05 as U8, b'a', b'/',
+			b'#', b'/', b'b', 0x00 as U8,
+		],
+		.V311,
+	)
 
 	// Valid filters still round trip.
-	let okSub = MustEncode(t, .Subscribe(SubscribePacket{
-		packetId: 5 as U16
-		topics: [TopicFilter.New("a/+/b", .AtMostOnce), TopicFilter.New("a/#", .AtLeastOnce), TopicFilter.New("#", .AtMostOnce)]
-		properties: []
-	}), .V311)
+	let okSub = MustEncode(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 5 as U16
+			topics: [
+				TopicFilter.New("a/+/b", .AtMostOnce),
+				TopicFilter.New("a/#", .AtLeastOnce),
+				TopicFilter.New("#", .AtMostOnce),
+			]
+			properties: []
+		}),
+		.V311,
+	)
 	match MustDecode(t, okSub, .V311) {
 		.Subscribe(s) => t.Equal(s.topics.Len(), 3)
 		_ => t.Error("expected Subscribe")
@@ -678,7 +811,11 @@ fun TestMqtt5PropertyValidation(t: ^testing.Test) {
 		username: .None
 		password: .None
 		will: .None
-		properties: [Property.SessionExpiryInterval(10 as U32), Property.User("a", "1"), Property.User("a", "2")]
+		properties: [
+			Property.SessionExpiryInterval(10 as U32),
+			Property.User("a", "1"),
+			Property.User("a", "2"),
+		]
 	}
 	let cw = MustEncode(t, .Connect(c), .V5)
 	match MustDecode(t, cw, .V5) {
@@ -687,89 +824,139 @@ fun TestMqtt5PropertyValidation(t: ^testing.Test) {
 	}
 
 	// Context violations rejected on encode.
-	ExpectEncodeErr(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: "t"
-		packetId: 0 as U16
-		payload: []
-		properties: [Property.SessionExpiryInterval(1 as U32)]
-	}), .V5)
-	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
-		sessionPresent: false
-		returnCode: 0 as U8
-		properties: [Property.ContentType("text/plain")]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "t"
+			packetId: 0 as U16
+			payload: []
+			properties: [Property.SessionExpiryInterval(1 as U32)]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.ConnAck(ConnAckPacket{
+			sessionPresent: false
+			returnCode: 0 as U8
+			properties: [Property.ContentType("text/plain")]
+		}),
+		.V5,
+	)
 
 	// Duplicate non-repeatable property.
-	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
-		sessionPresent: false
-		returnCode: 0 as U8
-		properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 10 as U16), .TwoByteInt(PROP_RECEIVE_MAXIMUM, 20 as U16)]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.ConnAck(ConnAckPacket{
+			sessionPresent: false
+			returnCode: 0 as U8
+			properties: [
+				.TwoByteInt(PROP_RECEIVE_MAXIMUM, 10 as U16),
+				.TwoByteInt(PROP_RECEIVE_MAXIMUM, 20 as U16),
+			]
+		}),
+		.V5,
+	)
 
 	// Value range checks.
-	ExpectEncodeErr(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: "t"
-		packetId: 0 as U16
-		payload: []
-		properties: [.Byte(PROP_PAYLOAD_FORMAT_INDICATOR, 2 as U8)]
-	}), .V5)
-	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
-		sessionPresent: false
-		returnCode: 0 as U8
-		properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 0 as U16)]
-	}), .V5)
-	ExpectEncodeErr(t, .ConnAck(ConnAckPacket{
-		sessionPresent: false
-		returnCode: 0 as U8
-		properties: [.FourByteInt(PROP_MAXIMUM_PACKET_SIZE, 0 as U32)]
-	}), .V5)
-	ExpectEncodeErr(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: "t"
-		packetId: 0 as U16
-		payload: []
-		properties: [.TwoByteInt(PROP_TOPIC_ALIAS, 0 as U16)]
-	}), .V5)
-	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
-		packetId: 1 as U16
-		topics: [TopicFilter.New("a", .AtMostOnce)]
-		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 0)]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "t"
+			packetId: 0 as U16
+			payload: []
+			properties: [.Byte(PROP_PAYLOAD_FORMAT_INDICATOR, 2 as U8)]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.ConnAck(ConnAckPacket{
+			sessionPresent: false
+			returnCode: 0 as U8
+			properties: [.TwoByteInt(PROP_RECEIVE_MAXIMUM, 0 as U16)]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.ConnAck(ConnAckPacket{
+			sessionPresent: false
+			returnCode: 0 as U8
+			properties: [.FourByteInt(PROP_MAXIMUM_PACKET_SIZE, 0 as U32)]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "t"
+			packetId: 0 as U16
+			payload: []
+			properties: [.TwoByteInt(PROP_TOPIC_ALIAS, 0 as U16)]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New("a", .AtMostOnce)]
+			properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 0)]
+		}),
+		.V5,
+	)
 
 	// Mismatched property variant / invalid UTF-8 in property string.
-	ExpectEncodeErr(t, .Connect(ConnectPacket{
-		protocol: .V5
-		clientId: "c"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .None
-		will: .None
-		properties: [.Utf8String(PROP_SESSION_EXPIRY_INTERVAL, "x")]
-	}), .V5)
-	ExpectEncodeErr(t, .Connect(ConnectPacket{
-		protocol: .V5
-		clientId: "c"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .None
-		will: .None
-		properties: [Property.User(BytesToString([0xED as U8, 0xA0 as U8, 0x80 as U8]), "v")]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V5
+			clientId: "c"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: [.Utf8String(PROP_SESSION_EXPIRY_INTERVAL, "x")]
+		}),
+		.V5,
+	)
+	ExpectEncodeErr(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V5
+			clientId: "c"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: [Property.User(BytesToString([0xED as U8, 0xA0 as U8, 0x80 as U8]), "v")]
+		}),
+		.V5,
+	)
 
 	// Decode rejects context violation (Payload Format Indicator in CONNACK).
 	ExpectDecodeErr(t, [0x20 as U8, 0x05 as U8, 0x00 as U8, 0x00 as U8, 0x02 as U8, 0x01 as U8, 0x00 as U8], .V5)
 	// Decode rejects duplicate Receive Maximum in CONNACK.
-	ExpectDecodeErr(t, [0x20 as U8, 0x09 as U8, 0x00 as U8, 0x00 as U8, 0x06 as U8, 0x21 as U8, 0x01 as U8, 0x00 as U8, 0x21 as U8, 0x01 as U8, 0x00 as U8], .V5)
+	ExpectDecodeErr(
+		t,
+		[
+			0x20 as U8, 0x09 as U8, 0x00 as U8, 0x00 as U8, 0x06 as U8, 0x21 as U8, 0x01 as U8,
+			0x00 as U8, 0x21 as U8, 0x01 as U8, 0x00 as U8,
+		],
+		.V5,
+	)
 }
 
 @Test
@@ -801,67 +988,114 @@ fun TestMqtt5PropertyEdgeCases(t: ^testing.Test) {
 		topic: "t"
 		packetId: 0 as U16
 		payload: []
-		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1), .VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2)]
+		properties: [
+			.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1),
+			.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2),
+		]
 	}
 	let pw = MustEncode(t, .Publish(pubPkt), .V5)
 	match MustDecode(t, pw, .V5) {
 		.Publish(p) => t.Equal(p.properties.Len(), 2)
 		_ => t.Error("expected Publish")
 	}
-	ExpectEncodeErr(t, .Subscribe(SubscribePacket{
-		packetId: 1 as U16
-		topics: [TopicFilter.New("a", .AtMostOnce)]
-		properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1), .VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2)]
-	}), .V5)
-	ExpectDecodeErr(t, [0x82 as U8, 0x0B as U8, 0x00 as U8, 0x01 as U8, 0x04 as U8, 0x0B as U8, 0x01 as U8, 0x0B as U8, 0x02 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8], .V5)
+	ExpectEncodeErr(
+		t,
+		.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New("a", .AtMostOnce)]
+			properties: [.VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 1), .VarInt(PROP_SUBSCRIPTION_IDENTIFIER, 2)]
+		}),
+		.V5,
+	)
+	ExpectDecodeErr(
+		t,
+		[
+			0x82 as U8, 0x0B as U8, 0x00 as U8, 0x01 as U8, 0x04 as U8, 0x0B as U8, 0x01 as U8,
+			0x0B as U8, 0x02 as U8, 0x00 as U8, 0x01 as U8, b'a', 0x00 as U8,
+		],
+		.V5,
+	)
 
 	// Response Topic must be a valid topic name without wildcards.
-	ExpectEncodeErr(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: "t"
-		packetId: 0 as U16
-		payload: []
-		properties: [.Utf8String(PROP_RESPONSE_TOPIC, "a/+")]
-	}), .V5)
-	ExpectDecodeErr(t, [0x30 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, b't', 0x06 as U8, 0x08 as U8, 0x00 as U8, 0x03 as U8, b'a', b'/', b'+'], .V5)
-	let okResp = MustEncode(t, .Publish(PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: "t"
-		packetId: 0 as U16
-		payload: []
-		properties: [.Utf8String(PROP_RESPONSE_TOPIC, "reply/a")]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "t"
+			packetId: 0 as U16
+			payload: []
+			properties: [.Utf8String(PROP_RESPONSE_TOPIC, "a/+")]
+		}),
+		.V5,
+	)
+	ExpectDecodeErr(
+		t,
+		[
+			0x30 as U8, 0x0A as U8, 0x00 as U8, 0x01 as U8, b't', 0x06 as U8, 0x08 as U8,
+			0x00 as U8, 0x03 as U8, b'a', b'/', b'+',
+		],
+		.V5,
+	)
+	let okResp = MustEncode(
+		t,
+		.Publish(PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "t"
+			packetId: 0 as U16
+			payload: []
+			properties: [.Utf8String(PROP_RESPONSE_TOPIC, "reply/a")]
+		}),
+		.V5,
+	)
 	match MustDecode(t, okResp, .V5) {
 		.Publish(p) => t.Equal(p.properties.Len(), 1)
 		_ => t.Error("expected Publish")
 	}
 
 	// Authentication Data requires an Authentication Method in CONNECT/CONNACK.
-	ExpectEncodeErr(t, .Connect(ConnectPacket{
-		protocol: .V5
-		clientId: "c"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .None
-		will: .None
-		properties: [.BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8])]
-	}), .V5)
-	ExpectDecodeErr(t, [0x20 as U8, 0x07 as U8, 0x00 as U8, 0x00 as U8, 0x04 as U8, 0x16 as U8, 0x00 as U8, 0x01 as U8, 0xAA as U8], .V5)
-	let okAuth = MustEncode(t, .Connect(ConnectPacket{
-		protocol: .V5
-		clientId: "c"
-		cleanSession: true
-		keepAlive: 60 as U16
-		username: .None
-		password: .None
-		will: .None
-		properties: [.Utf8String(PROP_AUTHENTICATION_METHOD, "PLAIN"), .BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8])]
-	}), .V5)
+	ExpectEncodeErr(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V5
+			clientId: "c"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: [.BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8])]
+		}),
+		.V5,
+	)
+	ExpectDecodeErr(
+		t,
+		[
+			0x20 as U8, 0x07 as U8, 0x00 as U8, 0x00 as U8, 0x04 as U8, 0x16 as U8, 0x00 as U8,
+			0x01 as U8, 0xAA as U8,
+		],
+		.V5,
+	)
+	let okAuth = MustEncode(
+		t,
+		.Connect(ConnectPacket{
+			protocol: .V5
+			clientId: "c"
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: [
+				.Utf8String(PROP_AUTHENTICATION_METHOD, "PLAIN"),
+				.BinaryData(PROP_AUTHENTICATION_DATA, [1 as U8]),
+			]
+		}),
+		.V5,
+	)
 	match MustDecode(t, okAuth, .V5) {
 		.Connect(c) => t.Equal(c.properties.Len(), 2)
 		_ => t.Error("expected Connect")
@@ -889,7 +1123,11 @@ fun TestStreamingLargeFragmentedStream(t: ^testing.Test) {
 	var fed: I64 = 0
 	for fed < stream.Len() {
 		let step = 1 + fed % 7
-		let end = if fed + step > stream.Len() { stream.Len() } else { fed + step }
+		let end = if fed + step > stream.Len() {
+			stream.Len()
+		} else {
+			fed + step
+		}
 		dec.FeedString(String.FromBytes(stream[fed..end]))
 		fed = end
 		for true {
@@ -955,7 +1193,11 @@ fun TestStreamingLargeFragmentedStream(t: ^testing.Test) {
 fun TestStreamingCompactionPreservesPartialFrame(t: ^testing.Test) {
 	let ping = MustEncode(t, .PingReq, .V311)
 	let prefixCount: I64 = 3000
-	let publishWire = MustEncode(t, .Publish(PublishPacket.FromString("frag/topic", "abcdefghij", .AtMostOnce, false, 0 as U16)), .V311)
+	let publishWire = MustEncode(
+		t,
+		.Publish(PublishPacket.FromString("frag/topic", "abcdefghij", .AtMostOnce, false, 0 as U16)),
+		.V311,
+	)
 	let splitAt = publishWire.Len() / 2
 	let combined: List[U8] = List[U8].WithCapacity(prefixCount * 2 + splitAt)
 	var i = 0

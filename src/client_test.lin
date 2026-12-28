@@ -78,7 +78,9 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 			.Ok(got) => got
 			.Err(_) => break
 		}
-		if n == 0 { break }
+		if n == 0 {
+			break
+		}
 
 		for true {
 			let pkt = match dec.DecodeNext() {
@@ -99,20 +101,36 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 							code = if proto.IsV5() { 0x86 as U8 } else { 0x04 as U8 }
 						}
 					}
-					let ackProps: List[Property] = if proto.IsV5() && code == 0 as U8 { [Property.User("broker", "lin-mock")] } else { [] }
-					_ = SendPacketOnTransport(var transport, .ConnAck(ConnAckPacket{
-						sessionPresent: cfg.sessionPresent && code == 0 as U8
-						returnCode: code
-						properties: ackProps
-					}), proto)
-					if code != 0 as U8 { return }
+					let ackProps: List[Property] = if proto.IsV5() && code == 0 as U8 {
+						[Property.User("broker", "lin-mock")]
+					} else {
+						[]
+					}
+					_ = SendPacketOnTransport(
+						var transport,
+						.ConnAck(ConnAckPacket{
+							sessionPresent: cfg.sessionPresent && code == 0 as U8
+							returnCode: code
+							properties: ackProps
+						}),
+						proto,
+					)
+					if code != 0 as U8 {
+						return
+					}
 					connected = true
 				}
 				.Publish(p) => {
-					if !connected { return }
+					if !connected {
+						return
+					}
 					match p.qos {
 						.AtLeastOnce => {
-							if !SendPacketOnTransport(var transport, .PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }), proto) {
+							if !SendPacketOnTransport(
+									var transport,
+									.PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }),
+									proto,
+								) {
 								return
 							}
 						}
@@ -120,7 +138,11 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 					}
 					// Loopback delivery if this client is subscribed to the exact topic.
 					if let .Some(grantedQos) = subs.Get(p.topic) {
-						let delivQos = if grantedQos == 1 as U8 && p.qos.ToU8() == 1 as U8 { QoS.AtLeastOnce } else { QoS.AtMostOnce }
+						let delivQos = if grantedQos == 1 as U8 && p.qos.ToU8() == 1 as U8 {
+							QoS.AtLeastOnce
+						} else {
+							QoS.AtMostOnce
+						}
 						let delivId: U16 = match delivQos {
 							.AtMostOnce => 0 as U16
 							.AtLeastOnce => {
@@ -129,15 +151,19 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 								id
 							}
 						}
-						if !SendPacketOnTransport(var transport, .Publish(PublishPacket{
-							dup: false
-							qos: delivQos
-							retain: p.retain
-							topic: p.topic
-							packetId: delivId
-							payload: p.payload
-							properties: p.properties
-						}), proto) {
+						if !SendPacketOnTransport(
+								var transport,
+								.Publish(PublishPacket{
+									dup: false
+									qos: delivQos
+									retain: p.retain
+									topic: p.topic
+									packetId: delivId
+									payload: p.payload
+									properties: p.properties
+								}),
+								proto,
+							) {
 							return
 						}
 					}
@@ -146,7 +172,9 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 					// Client acknowledged our QoS 1 delivery.
 				}
 				.Subscribe(s) => {
-					if !connected { return }
+					if !connected {
+						return
+					}
 					let codes: List[U8] = []
 					var i = 0
 					for i < s.topics.Len() {
@@ -156,12 +184,18 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 						codes.Push(q)
 						i += 1
 					}
-					if !SendPacketOnTransport(var transport, .SubAck(SubAckPacket{ packetId: s.packetId; returnCodes: codes; properties: [] }), proto) {
+					if !SendPacketOnTransport(
+							var transport,
+							.SubAck(SubAckPacket{ packetId: s.packetId; returnCodes: codes; properties: [] }),
+							proto,
+						) {
 						return
 					}
 				}
 				.Unsubscribe(u) => {
-					if !connected { return }
+					if !connected {
+						return
+					}
 					let codes: List[U8] = []
 					var i = 0
 					for i < u.topics.Len() {
@@ -169,13 +203,21 @@ fun ServeMockBroker(var transport: Transport, cfg: MockBrokerConfig) {
 						codes.Push(0 as U8)
 						i += 1
 					}
-					if !SendPacketOnTransport(var transport, .UnsubAck(UnsubAckPacket{ packetId: u.packetId; reasonCodes: codes; properties: [] }), proto) {
+					if !SendPacketOnTransport(
+							var transport,
+							.UnsubAck(UnsubAckPacket{ packetId: u.packetId; reasonCodes: codes; properties: [] }),
+							proto,
+						) {
 						return
 					}
 				}
 				.PingReq => {
-					if !connected { return }
-					if !SendPacketOnTransport(var transport, .PingResp, proto) { return }
+					if !connected {
+						return
+					}
+					if !SendPacketOnTransport(var transport, .PingResp, proto) {
+						return
+					}
 				}
 				.Disconnect(_) => {
 					return
@@ -444,7 +486,13 @@ fun TestClientV5EndToEnd(t: ^testing.Test) {
 	let granted = client.Subscribe("v5/events", .AtLeastOnce).Ok() ?? 0x80 as U8
 	t.Equal(granted as I64, 1)
 
-	match client.PublishWithProperties("v5/events", StringToBytes("payload-v5"), .AtLeastOnce, false, [Property.ContentType("application/json"), Property.User("trace", "123")]) {
+	match client.PublishWithProperties(
+		"v5/events",
+		StringToBytes("payload-v5"),
+		.AtLeastOnce,
+		false,
+		[Property.ContentType("application/json"), Property.User("trace", "123")],
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Error("v5 publish failed: " + e.ToString())
 	}
@@ -558,7 +606,9 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 					.Ok(got) => got
 					.Err(_) => break
 				}
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				for true {
 					let pkt = match dec.DecodeNext() {
 						.Ok(.Some(p)) => p
@@ -567,7 +617,11 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 					}
 					match pkt {
 						.Connect(_) => {
-							if !SendPacketOnTransport(var transport, .ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), ProtocolVersion.V311) {
+							if !SendPacketOnTransport(
+									var transport,
+									.ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }),
+									ProtocolVersion.V311,
+								) {
 								return
 							}
 						}
@@ -577,7 +631,16 @@ fun TestClientLargePendingQueueCompaction(t: ^testing.Test) {
 								let burst: List[U8] = List[U8].WithCapacity(queuedCount * 24)
 								var i = 0
 								for i < queuedCount {
-									let item = MustEncodeForTest(.Publish(PublishPacket.FromString("burst/topic", "item-${i}", .AtMostOnce, false, 0 as U16)), .V311)
+									let item = MustEncodeForTest(
+										.Publish(PublishPacket.FromString(
+											"burst/topic",
+											"item-${i}",
+											.AtMostOnce,
+											false,
+											0 as U16,
+										)),
+										.V311,
+									)
 									burst.AppendAll(item)
 									i += 1
 								}
@@ -745,7 +808,7 @@ fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
 
 @Test
 fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed cert generation failed: " + e)
@@ -769,7 +832,7 @@ fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+		let conn = match tls.TlsServer.Accept(tcp, srvCfg) {
 			.Ok(s) => s
 			.Err(_) => {
 				var c = tcp
@@ -862,7 +925,7 @@ fun TestClientTlsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 
 @Test
 fun TestClientTlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed cert generation failed: " + e)
@@ -982,8 +1045,11 @@ fun TestClientTlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var transport = Transport.Plain(tcp)
-		let ack = MustEncodeForTest(.ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }), .V311)
+		let transport = Transport.Plain(tcp)
+		let ack = MustEncodeForTest(
+			.ConnAck(ConnAckPacket{ sessionPresent: false; returnCode: 0 as U8; properties: [] }),
+			.V311,
+		)
 		_ = transport.WriteAll(ack.AsSlice())
 		transport.Close()
 		true

@@ -20,8 +20,12 @@ def ProtocolVersion {
 	/// Parses a wire protocol level byte into a `ProtocolVersion`.
 
 	pub fun FromLevel(level: U8) -> ?ProtocolVersion {
-		if level == 4 as U8 { return .Some(.V311) }
-		if level == 5 as U8 { return .Some(.V5) }
+		if level == 4 as U8 {
+			return .Some(.V311)
+		}
+		if level == 5 as U8 {
+			return .Some(.V5)
+		}
 		.None
 	}
 
@@ -55,8 +59,12 @@ def QoS {
 	/// Parses a QoS byte (`0` or `1`). Returns `.None` for unsupported values.
 
 	pub fun FromU8(v: U8) -> ?QoS {
-		if v == 0 as U8 { return .Some(.AtMostOnce) }
-		if v == 1 as U8 { return .Some(.AtLeastOnce) }
+		if v == 0 as U8 {
+			return .Some(.AtMostOnce)
+		}
+		if v == 1 as U8 {
+			return .Some(.AtLeastOnce)
+		}
 		.None
 	}
 }
@@ -98,17 +106,39 @@ def PacketType {
 
 	pub fun FromU8(v: U8) -> ?PacketType {
 		let code = v as I64
-		if code == 1 { return .Some(.Connect) }
-		if code == 2 { return .Some(.ConnAck) }
-		if code == 3 { return .Some(.Publish) }
-		if code == 4 { return .Some(.PubAck) }
-		if code == 8 { return .Some(.Subscribe) }
-		if code == 9 { return .Some(.SubAck) }
-		if code == 10 { return .Some(.Unsubscribe) }
-		if code == 11 { return .Some(.UnsubAck) }
-		if code == 12 { return .Some(.PingReq) }
-		if code == 13 { return .Some(.PingResp) }
-		if code == 14 { return .Some(.Disconnect) }
+		if code == 1 {
+			return .Some(.Connect)
+		}
+		if code == 2 {
+			return .Some(.ConnAck)
+		}
+		if code == 3 {
+			return .Some(.Publish)
+		}
+		if code == 4 {
+			return .Some(.PubAck)
+		}
+		if code == 8 {
+			return .Some(.Subscribe)
+		}
+		if code == 9 {
+			return .Some(.SubAck)
+		}
+		if code == 10 {
+			return .Some(.Unsubscribe)
+		}
+		if code == 11 {
+			return .Some(.UnsubAck)
+		}
+		if code == 12 {
+			return .Some(.PingReq)
+		}
+		if code == 13 {
+			return .Some(.PingResp)
+		}
+		if code == 14 {
+			return .Some(.Disconnect)
+		}
 		.None
 	}
 }
@@ -392,7 +422,9 @@ def Packet {
 /// Converts a `String` into a `List[U8]` of its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
 	let n = s.Len()
-	if n == 0 { return [] }
+	if n == 0 {
+		return []
+	}
 	let out: List[U8] = List[U8].WithCapacity(n)
 	out.AppendSlice(s.Bytes())
 	out
@@ -400,6 +432,8 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Converts a `List[U8]` into a raw byte `String`.
 pub fun BytesToString(data: List[U8]) -> String {
-	if data.Len() == 0 { return "" }
+	if data.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(data)
 }
