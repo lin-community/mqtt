@@ -601,10 +601,82 @@ fun EstimatePacketBodyCapacity(pkt: Packet) -> I64 {
 	}
 }
 
+fun VarIntLen(value: I64) -> I64 {
+	if value < 128 {
+		return 1
+	}
+	if value < 16384 {
+		return 2
+	}
+	if value < 2097152 {
+		return 3
+	}
+	4
+}
+
 /// Encodes an MQTT `Packet` to wire bytes for the given `protocol` version.
 ///
 /// For `Packet.Connect`, `pkt.protocol` determines the wire encoding.
 pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+	// Single-buffer fast path for PUBLISH (avoids allocating and copying a full intermediate `body` buffer).
+	match pkt {
+		.Publish(p) => {
+			if !protocol.IsV5() || p.properties.Len() == 0 {
+				if !IsValidTopicName(p.topic) {
+					return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+				}
+				let qosVal = p.qos.ToU8() as I64
+				if qosVal == 0 && p.dup {
+					return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+				}
+				if qosVal > 0 && p.packetId == 0 as U16 {
+					return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+				}
+				let topicLen = p.topic.Len()
+				if topicLen > 65535 {
+					return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
+				}
+				let remLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) +
+					(if protocol.IsV5() { 1 } else { 0 }) + p.payload.Len()
+				if remLen > MAX_VAR_INT {
+					return .Err(MqttError.Protocol("variable byte integer out of range: ${remLen}"))
+				}
+				var flags = qosVal << 1
+				if p.dup {
+					flags = flags | 0x08
+				}
+				if p.retain {
+					flags = flags | 0x01
+				}
+				let out = List[U8].WithCapacity(1 + VarIntLen(remLen) + remLen)
+				out.Push((0x30 | flags) as U8)
+				try WriteVarInt(out, remLen)
+				WriteU16(out, topicLen as U16)
+				out.AppendSlice(p.topic.Bytes())
+				if qosVal > 0 {
+					WriteU16(out, p.packetId)
+				}
+				if protocol.IsV5() {
+					out.Push(0 as U8)
+				}
+				AppendBytes(out, p.payload)
+				return .Ok(out)
+			}
+		}
+		.PingReq => {
+			let out = List[U8].WithCapacity(2)
+			out.Push(0xC0 as U8)
+			out.Push(0 as U8)
+			return .Ok(out)
+		}
+		.PingResp => {
+			let out = List[U8].WithCapacity(2)
+			out.Push(0xD0 as U8)
+			out.Push(0 as U8)
+			return .Ok(out)
+		}
+		_ => {}
+	}
 	let body: List[U8] = List[U8].WithCapacity(EstimatePacketBodyCapacity(pkt))
 	var headerByte: U8 = 0 as U8
 
