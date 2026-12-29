@@ -1,0 +1,284 @@
+//! Adversarial MQTT 3.1.1 / 5.0 wire-codec torture suite:
+//! - Exact Remaining Length varint boundaries (0, 127, 128, 16383, 16384, 2097151, 2097152, 268435455)
+//!   + 5-byte malformed varint & non-minimal overlong varint rejection
+//! - Oversized packet bomb cap BEFORE allocating
+//! - Strict topic-filter wildcard rules ('#' only last, '+' entire level, reject NUL '\0' & empty)
+//! - Invalid QoS 3 & reserved fixed/variable header flags rejection across all packet types
+//! - Concurrent `--race` stress across varint, packet encode/decode, and streaming Decoder.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestMqttRemainingLengthExactBoundariesAndMalformedVarints(t: ^testing.Test) {
+	// Exact MQTT 3.1.1 / 5.0 Table 2.4 Remaining Length boundaries.
+	let vals: List[I64] = [0, 127, 128, 16383, 16384, 2097151, 2097152, 268435455]
+	let expectedLens: List[I64] = [1, 1, 2, 2, 3, 3, 4, 4]
+	let expectedWire: List[List[U8]] = [
+		[0x00u8], [0x7Fu8], [0x80u8, 0x01u8], [0xFFu8, 0x7Fu8], [0x80u8, 0x80u8, 0x01u8],
+		[0xFFu8, 0xFFu8, 0x7Fu8], [0x80u8, 0x80u8, 0x80u8, 0x01u8],
+		[0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8],
+	]
+
+	var i: I64 = 0
+	for i < vals.Len() {
+		let enc = t.AssertOk(EncodeVarInt(vals[i]))
+		t.Equal(enc.Len(), expectedLens[i])
+		var j: I64 = 0
+		for j < enc.Len() {
+			t.Equal(enc[j] as I64, expectedWire[i][j] as I64)
+			j += 1
+		}
+		let dec = t.AssertOk(DecodeVarInt(enc, 0))
+		t.Equal(dec.value, vals[i])
+		t.Equal(dec.bytesRead, expectedLens[i])
+		i += 1
+	}
+
+	// Out-of-range encode (-1, 268435456) must fail.
+	t.Assert(EncodeVarInt(-1).IsErr(), "negative varint encode must fail")
+	t.Assert(EncodeVarInt(268435456).IsErr(), "MAX_VAR_INT+1 encode must fail")
+
+	// 5-byte malformed varints (4th byte still has continuation bit 0x80 set) must fail with Protocol.
+	let bad5a: List[U8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+	match DecodeVarInt(bad5a, 0) {
+		.Ok(_) => t.Fail("5-byte varint must fail")
+		.Err(e) => t.Assert(e.kind == .Protocol)
+	}
+	let bad5b: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8]
+	match DecodeVarInt(bad5b, 0) {
+		.Ok(_) => t.Fail("5-byte 0xFF varint must fail")
+		.Err(e) => t.Assert(e.kind == .Protocol)
+	}
+
+	// Non-minimal / overlong varints ([0x80, 0x00], [0x81, 0x80, 0x00]) must fail with Protocol.
+	let overlong2: List[U8] = [0x80u8, 0x00u8]
+	t.Assert(DecodeVarInt(overlong2, 0).IsErr(), "overlong 2-byte varint must fail")
+	let overlong3: List[U8] = [0x81u8, 0x80u8, 0x00u8]
+	t.Assert(DecodeVarInt(overlong3, 0).IsErr(), "overlong 3-byte varint must fail")
+}
+
+@Test
+fun TestMqttOversizedPacketBombBeforeAlloc(t: ^testing.Test) {
+	// 5-byte PUBLISH header claiming Remaining Length = 268,435,455 (256 MiB) -> fails closed BEFORE alloc!
+	let bomb: List[U8] = [0x30u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+	var dec = Decoder.New(.V311)
+	dec.Feed(bomb)
+	match dec.DecodeNext() {
+		.Ok(_) => t.Fail("256 MiB MQTT packet bomb must fail closed immediately")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol error for oversized remaining length")
+	}
+
+	// Custom maxPacketSize=1024 rejects 1025-byte header BEFORE body arrives.
+	var decTight = Decoder.New(.V5)
+	decTight.SetMaxPacketSize(1024)
+	let hdr1025: List[U8] = [0x30u8, 0x81u8, 0x08u8] // 1 + 8*128 = 1025
+	decTight.Feed(hdr1025)
+	t.Assert(decTight.DecodeNext().IsErr(), "1025B packet with maxPacketSize=1024 must fail closed")
+
+	// Exact maxPacketSize=1024 header waits cleanly (Ok(None)) without error.
+	var decExact = Decoder.New(.V5)
+	decExact.SetMaxPacketSize(1024)
+	let hdr1024: List[U8] = [0x30u8, 0x80u8, 0x08u8] // 8*128 = 1024
+	decExact.Feed(hdr1024)
+	match t.AssertOk(decExact.DecodeNext()) {
+		.None => {}
+		.Some(_) => t.Fail("incomplete 1024B packet must return None")
+	}
+}
+
+@Test
+fun TestMqttTopicFilterWildcardAndUtf8Torture(t: ^testing.Test) {
+	let validFilters: List[String] = [
+		"#", "/#", "a/#", "a/b/#", "+", "/+", "+/", "+/+", "a/+/b", "a/+/#", "sensors/room1/temp",
+	]
+	for f in validFilters {
+		let pkt = Packet.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New(f, .AtMostOnce)]
+			properties: []
+		})
+		let wire = t.AssertOk(EncodePacket(pkt, .V311))
+		t.Assert(DecodePacket(wire, .V311).IsOk(), "valid filter must round-trip: " + f)
+	}
+
+	let invalidFilters: List[String] = [
+		"", "a/#/b", "#/", "#/#", "a#", "#a", "a/b#c", "a+", "+a", "a/+b/c", "a/b+/c", "a++b",
+		"a\0b", "\0",
+	]
+	for bad in invalidFilters {
+		let sub = Packet.Subscribe(SubscribePacket{
+			packetId: 1 as U16
+			topics: [TopicFilter.New(bad, .AtMostOnce)]
+			properties: []
+		})
+		t.Assert(EncodePacket(sub, .V311).IsErr(), "invalid SUBSCRIBE filter must fail encode: " + bad)
+		t.Assert(EncodePacket(sub, .V5).IsErr(), "invalid MQTT5 SUBSCRIBE filter must fail encode: " + bad)
+
+		// Also construct raw wire SUBSCRIBE packet and ensure DecodePacket rejects it!
+		let raw: List[U8] = [0x82u8]
+		let remLen = 2 + 2 + bad.Len() + 1
+		let vi = t.AssertOk(EncodeVarInt(remLen))
+		raw.AppendSlice(vi.AsSlice())
+		raw.Push(0u8)
+		raw.Push(1u8)
+		raw.Push(((bad.Len() >> 8) & 0xFF) as U8)
+		raw.Push((bad.Len() & 0xFF) as U8)
+		raw.AppendSlice(bad.Bytes())
+		raw.Push(0u8)
+		t.Assert(DecodePacket(raw, .V311).IsErr(), "DecodePacket SUBSCRIBE must reject invalid filter: " + bad)
+	}
+
+	// Wildcards and empty/NUL forbidden in PUBLISH topic names.
+	let badPubTopics: List[String] = ["", "#", "+", "a/+", "a/#", "a\0b"]
+	for bt in badPubTopics {
+		let p = Packet.Publish(PublishPacket.FromString(bt, "x", .AtMostOnce, false, 0 as U16))
+		t.Assert(EncodePacket(p, .V311).IsErr(), "PUBLISH must reject topic: " + bt)
+	}
+}
+
+@Test
+fun TestMqttInvalidQos3AndReservedFlagsRejection(t: ^testing.Test) {
+	// 1. PUBLISH with QoS 3 (flags bits 2..1 = 0b11 -> header byte 0x36) -> MUST fail!
+	let pubQos3: List[U8] = [0x36u8, 0x05u8, 0x00u8, 0x01u8, b'a', 0x00u8, 0x01u8]
+	t.Assert(DecodePacket(pubQos3, .V311).IsErr(), "PUBLISH QoS 3 must fail in 3.1.1")
+	t.Assert(DecodePacket(pubQos3, .V5).IsErr(), "PUBLISH QoS 3 must fail in 5.0")
+
+	// 2. PUBLISH with QoS 0 and DUP=1 (header byte 0x38) -> MUST fail!
+	let pubQos0Dup: List[U8] = [0x38u8, 0x03u8, 0x00u8, 0x01u8, b'a']
+	t.Assert(DecodePacket(pubQos0Dup, .V311).IsErr(), "PUBLISH QoS 0 with DUP=1 must fail")
+
+	// 3. PUBLISH QoS 1 with packetId=0 -> MUST fail!
+	let pubId0: List[U8] = [0x32u8, 0x05u8, 0x00u8, 0x01u8, b'a', 0x00u8, 0x00u8]
+	t.Assert(DecodePacket(pubId0, .V311).IsErr(), "PUBLISH QoS 1 with packetId=0 must fail")
+
+	// 4. SUBSCRIBE with QoS 3 option byte (0x03) and reserved high bits (0x04 in 3.1.1, 0x40 in 5.0) -> MUST fail!
+	let subQos3: List[U8] = [0x82u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, b'a', 0x03u8]
+	t.Assert(DecodePacket(subQos3, .V311).IsErr(), "SUBSCRIBE QoS 3 must fail")
+	let subBadRes311: List[U8] = [0x82u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, b'a', 0x04u8]
+	t.Assert(DecodePacket(subBadRes311, .V311).IsErr(), "SUBSCRIBE reserved option bits must fail in 3.1.1")
+	let subBadRes5: List[U8] = [
+		0x82u8, 0x07u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, b'a', 0x40u8,
+	]
+	t.Assert(DecodePacket(subBadRes5, .V5).IsErr(), "SUBSCRIBE reserved bits 6..7 must fail in 5.0")
+
+	// 5. Reserved fixed header flags across EVERY control packet type + reserved packet types 0 & 15.
+	let badFlags: List[List[U8]] = [
+		[0x00u8, 0x00u8],
+		[0xF0u8, 0x00u8],
+		[0x11u8, 0x00u8],
+		[0x21u8, 0x02u8, 0x00u8, 0x00u8],
+		[0x20u8, 0x02u8, 0x02u8, 0x00u8],
+		[0x41u8, 0x02u8, 0x00u8, 0x01u8],
+		[
+			0x80u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, b'a', 0x00u8,
+		],
+		[
+			0x83u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, b'a', 0x00u8,
+		],
+		[0x91u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8],
+		[0xA0u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, b'a'],
+		[0xB1u8, 0x02u8, 0x00u8, 0x01u8],
+		[0xC1u8, 0x00u8],
+		[0xC0u8, 0x01u8, 0x00u8],
+		[0xD1u8, 0x00u8],
+		[0xE1u8, 0x00u8],
+	]
+	// PacketType 0 (reserved)
+	// PacketType 15 (reserved)
+	// CONNECT flags != 0
+	// CONNACK flags != 0
+	// CONNACK ackFlags reserved bit != 0
+	// PUBACK flags != 0
+	// SUBSCRIBE flags != 0x02
+	// SUBSCRIBE flags != 0x02
+	// SUBACK flags != 0
+	// UNSUBSCRIBE flags != 0x02
+	// UNSUBACK flags != 0
+	// PINGREQ flags != 0
+	// PINGREQ remaining length != 0
+	// PINGRESP flags != 0
+	// DISCONNECT flags != 0
+	for raw in badFlags {
+		t.Assert(DecodePacket(raw, .V311).IsErr(), "malformed fixed header flags/type must fail")
+	}
+
+	// 6. CONNECT reserved flag bit 0 == 1 & Will QoS 3 -> MUST fail!
+	let connBadRes: List[U8] = [
+		0x10u8, 0x0Cu8, 0x00u8, 0x04u8, b'M', b'Q', b'T', b'T', 0x04u8, 0x01u8, 0x00u8, 0x3Cu8,
+		0x00u8, 0x00u8,
+	]
+	t.Assert(DecodePacket(connBadRes, .V311).IsErr(), "CONNECT reserved flag bit 0 must fail")
+	let connWillQos3: List[U8] = [
+		0x10u8, 0x10u8, 0x00u8, 0x04u8, b'M', b'Q', b'T', b'T', 0x04u8, 0x1Cu8, 0x00u8, 0x3Cu8,
+		0x00u8, 0x00u8, 0x00u8, 0x01u8, b'w', 0x00u8, 0x00u8,
+	]
+	t.Assert(DecodePacket(connWillQos3, .V311).IsErr(), "CONNECT Will QoS 3 must fail")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestMqttConcurrentTortureRaceStress(t: ^testing.Test) {
+	let v5Pub = t.AssertOk(EncodePacket(
+		Packet.Publish(PublishPacket{
+			dup: false
+			qos: .AtLeastOnce
+			retain: true
+			topic: "telemetry/node-1"
+			packetId: 42 as U16
+			payload: StringToBytes("reading=98.6")
+			properties: [Property.User("k", "v"), Property.ContentType("text/plain")]
+		}),
+		.V5,
+	))
+	let bomb: List[U8] = [0x30u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 200 {
+				if let .Ok(.Publish(p)) = DecodePacket(v5Pub, .V5) {
+					if p.topic == "telemetry/node-1" && p.packetId == 42 as U16 {
+						ok += 1
+					}
+				}
+				var dec = Decoder.New(.V5)
+				dec.Feed(bomb)
+				if dec.DecodeNext().IsErr() {
+					ok += 1
+				}
+				let wire = EncodePacket(
+					Packet.Publish(PublishPacket.FromString(
+						"w/" + wid.ToString() + "/" + iter.ToString(),
+						"ok",
+						.AtMostOnce,
+						false,
+						0 as U16,
+					)),
+					.V311,
+				)
+				if let .Ok(bs) = wire {
+					if DecodePacket(bs, .V311).IsOk() {
+						ok += 1
+					}
+				}
+				if DecodeVarInt([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8], 0).IsErr() {
+					ok += 1
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 200 * 4)
+}

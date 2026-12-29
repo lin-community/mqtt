@@ -1,0 +1,89 @@
+//! Loopback `>= 64 KiB` `WriteVectoredPair` (`WriteMqttPublishVectored`) torture tests
+//! and `MqttProtocol` bomb/malformed-varint guards for `mqtt`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.testing
+
+fun MakeMqttBigPayload(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 37 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestMqttVectoredPair64KiBLoopbackV311AndV5(t: ^testing.Test) {
+	// 1. MqttProtocol rejects 256 MiB Remaining Length bomb BEFORE allocating, and 5-byte varints.
+	let dec = MqttProtocol(.V5, 1_048_576).decode
+	var rbBomb = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbBomb.Append([0x30u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8].AsSlice()).IsOk())
+	match dec(var rbBomb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "256 MiB bomb must return LimitExceeded")
+		.Ok(_) => t.Fail("256 MiB bomb must fail closed")
+	}
+	var rb5B = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rb5B.Append([0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8].AsSlice()).IsOk())
+	match dec(var rb5B) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "5-byte varint must return Protocol")
+		.Ok(_) => t.Fail("5-byte varint must fail closed")
+	}
+
+	// 2. Live loopback >= 64 KiB (80 KiB) WriteVectoredPair round-trip for BOTH MQTT 3.1.1 and MQTT 5.0!
+	let versions: List[ProtocolVersion] = [.V311, .V5]
+	let payloadLen: I64 = 81_920 // 80 KiB (>= 64 KiB)
+	let expected = MakeMqttBigPayload(payloadLen)
+
+	for ver in versions {
+		var opts = SmartTransportOptions.Default().WithProtocol(ver)
+		opts.maxPacketSize = 1_048_576
+		opts.maxReadBufferBytes = 2_097_152
+
+		let proc = smart_socket.MessageProcessor[Packet].FromHandler { sess, pkt =>
+			match pkt {
+				.Publish(p) => {
+					var copy = List[U8].WithCapacity(p.payload.Len())
+					copy.AppendSlice(p.payload.AsSlice())
+					_ = WriteMqttPublishVectored(sess, p.topic, var copy, p.qos, p.retain, p.packetId, ver)
+				}
+				_ => {}
+			}
+		}
+		var srv = SmartMqttServer.New(opts, proc)
+		let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+
+		var cli = SmartMqttClient.New(opts, 16)
+		t.Assert(cli.Connect("127.0.0.1:" + (port as I64).ToString()).IsOk())
+
+		var owned = List[U8].WithCapacity(payloadLen)
+		owned.AppendSlice(expected.AsSlice())
+		t.Assert(cli.SendPublishVectored("telemetry/large/80k", var owned, .AtLeastOnce, false, 77 as U16)
+			.IsOk())
+		t.Assert(cli.Flush(5_000).IsOk())
+
+		match t.AssertOk(cli.RecvPacket(5_000)) {
+			.Publish(p) => {
+				t.Equal(p.topic, "telemetry/large/80k")
+				t.Equal(p.packetId as I64, 77)
+				t.Equal(p.payload.Len(), payloadLen)
+				var eq = true
+				var idx: I64 = 0
+				for idx < payloadLen {
+					if p.payload[idx] != expected[idx] {
+						eq = false
+						break
+					}
+					idx += 1
+				}
+				t.Assert(eq, "80 KiB WriteVectoredPair MQTT PUBLISH payload mismatch")
+			}
+			_ => t.Fail("expected echoed PUBLISH packet")
+		}
+		cli.Close()
+		srv.Shutdown()
+	}
+}
