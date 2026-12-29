@@ -1,53 +1,48 @@
 # mqtt
 
-Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP/TLS 1.3 client library built on `std.net` and `lin-community/tls`.
+English | [简体中文](README.zh-CN.md)
 
-基于 `std.net` 与 `lin-community/tls` 的纯 [Lin](https://github.com/linlang-dev/lin) MQTT 3.1.1 与 MQTT 5.0 协议编解码及 TCP/TLS 1.3 客户端库。
+Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP/TLS 1.3 client library built on `std.net` and `lin-community/tls` (`>=0.5.0`). Requires Lin `>=0.22.0`.
 
----
+## Features
 
-## Features / 特性
-
-- **Decoupled Packet Codec / 解耦的协议编解码层**
+- **Decoupled Packet Codec**
   - Works on all Lin targets without requiring `std.net`.
   - Supports all core control packets: `CONNECT`, `CONNACK`, `PUBLISH`, `PUBACK`, `SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, `UNSUBACK`, `PINGREQ`, `PINGRESP`, `DISCONNECT`.
   - Complete Variable Byte Integer (Remaining Length, 1–4 bytes, `0..=268435455`), UTF-8 string, binary payload, and MQTT 5.0 typed `Property` encoding/decoding.
+  - Single-buffer fast path for `PUBLISH`/`PINGREQ`/`PINGRESP` encoding.
   - Streaming buffered `Decoder` (`Feed` / `FeedString` / `DecodeNext`) with configurable `maxPacketSize` and strict malformed-frame validation.
-- **MQTT 3.1.1 & Basic MQTT 5.0 Support / 支持 MQTT 3.1.1 与基础 MQTT 5.0**
+- **MQTT 3.1.1 & Basic MQTT 5.0 Support**
   - Clean Session / Clean Start, Keep Alive, Last Will and Testament (`WillMessage`), Username/Password auth, and MQTT 5.0 properties & reason codes.
   - QoS 0 (`AtMostOnce`) and QoS 1 (`AtLeastOnce`) with automatic Packet Identifier allocation (`1..=65535`) and `PUBACK` handling.
-- **TCP & TLS 1.3 Client over `std.net` / 基于 `std.net` 的 TCP 与 TLS 1.3 客户端**
+- **TCP & TLS 1.3 Client over `std.net`**
   - `Connect`, `ConnectWithOptions`, `FromStream`, `FromTransport`, `Publish`, `PublishString`, `PublishWithProperties`, `Subscribe`, `SubscribeMany`, `Unsubscribe`, `UnsubscribeMany`, `Ping`, `ReadPacket`, `NextMessage`, `Disconnect`, `Close`.
   - Queues interleaved incoming packets while awaiting `PUBACK` / `SUBACK` / `UNSUBACK` / `PINGRESP`.
   - Unified `Transport` (`Plain(net.TcpStream)` / `Tls(tls.TlsStream)`) with append-style zero-copy reads, head-offset buffer compaction and `io.WriteAll` writes.
   - TLS 1.3 (`tlsEnabled = true`) verifies the server certificate chain and hostname by default; handshake or verification failures are rejected and never downgrade to plaintext. Supports custom `rootCaPem` and `serverName`.
   - IPv4 and IPv6 (`::1`) loopback support.
-- **Pure Lin Ecosystem / 纯 Lin 生态**
-  - Pure Lin only (`std.net` + pure-Lin `lin-community/tls`); full offline test suite including in-process local TCP and TLS 1.3 mock MQTT brokers.
+- **Pure Lin Ecosystem**
+  - Pure Lin only (`std.net` + pure-Lin `lin-community/tls >=0.5.0`); full offline test suite including in-process local TCP and TLS 1.3 mock MQTT brokers.
 
----
+## Installation
 
-## Installation / 安装
-
-Add `lin-community/mqtt` to your `lin.toml` / 在 `lin.toml` 中添加依赖：
+Add `lin-community/mqtt` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/mqtt" = "^0.1.2"
+"lin-community/mqtt" = "0.1.3"
 ```
 
-Then fetch and build / 拉取并构建：
+Then fetch and build:
 
 ```bash
 lin fetch
 lin build
 ```
 
----
+## Quick Start
 
-## Quick Start / 快速开始
-
-### Basic Client Usage / 基础客户端用法
+### Basic Client Usage
 
 ```lin
 import mqtt
@@ -74,7 +69,7 @@ pub fun Main() -> I64 {
 }
 ```
 
-### MQTT 5.0, Auth & Last Will / MQTT 5.0、鉴权与遗嘱消息
+### MQTT 5.0, Auth & Last Will
 
 ```lin
 import mqtt
@@ -96,7 +91,7 @@ pub fun ConnectV5() -> mqtt.Client ! mqtt.MqttError {
 }
 ```
 
-### TLS 1.3 (`mqtts`) / TLS 1.3 加密连接
+### TLS 1.3 (`mqtts`)
 
 ```lin
 import mqtt
@@ -115,7 +110,7 @@ pub fun ConnectTls(caPem: String) -> mqtt.Client ! mqtt.MqttError {
 }
 ```
 
-### Standalone Streaming Codec / 独立流式编解码器
+### Standalone Streaming Codec
 
 ```lin
 import mqtt
@@ -133,9 +128,7 @@ pub fun RoundTrip() -> Unit ! mqtt.MqttError {
 }
 ```
 
----
-
-## Development / 开发与测试
+## Development & Testing
 
 ```bash
 lin fetch .
@@ -146,6 +139,6 @@ lin test --no-cache --race .
 lin bench . --samples 5 --time 200ms
 ```
 
-## License / 许可证
+## License
 
 [Apache-2.0](LICENSE)
