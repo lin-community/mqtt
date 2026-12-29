@@ -1,0 +1,542 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` high-performance transport & framing
+//! adapter for MQTT 3.1.1 and MQTT 5.0 control packets.
+//!
+//! Provides:
+//! - `MqttProtocol(protocol, maxPacketSize)` implementing `smart_socket.Protocol[Packet]` with
+//!   zero-copy `ReadBuffer` Variable Byte Integer probing and fail-fast packet size guards.
+//! - Immutable `SharedBytes` zero-copy single-packet, `PUBLISH`, batch, and fan-out broadcast helpers.
+//! - Idle `PINGREQ` heartbeat plugin (`MqttHeartbeatPlugin`) and bounded backpressure options.
+//! - Optional TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithMqttTlsServer`).
+//! - Loopback-ready `SmartMqttServer` and `SmartMqttClient` wrappers on `smart_socket`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.time
+import tls
+
+/// Configuration options for `SmartMqttServer` and `SmartMqttClient`.
+pub struct SmartTransportOptions {
+	pub protocol: ProtocolVersion = .V311
+	pub maxPacketSize: I64 = DEFAULT_MAX_PACKET_SIZE
+	pub readBufferBytes: I64 = 16_384
+	pub maxReadBufferBytes: I64 = 2_097_152
+	pub writeQueueCap: I64 = 256
+	pub writeBatchMaxBytes: I64 = 65_536
+	pub maxSessions: I64 = 10_000
+	pub readIdleMs: I64 = 0
+	pub writeIdleMs: I64 = 0
+	pub idleScanMs: I64 = 0
+	pub backpressure: smart_socket.BackpressurePolicy = .Block
+	pub noDelay: Bool = true
+}
+
+def SmartTransportOptions {
+	/// Returns default MQTT 3.1.1 `smart-socket` transport options.
+	pub fun Default() -> SmartTransportOptions {
+		SmartTransportOptions{}
+	}
+
+	/// Returns a copy configured for MQTT 5.0.
+	pub fun WithProtocol(self, protocol: ProtocolVersion) -> SmartTransportOptions {
+		var next = self
+		next.protocol = protocol
+		next
+	}
+
+	/// Returns a copy configured with bounded outbound write-queue backpressure.
+	pub fun WithBackpressure(
+		self,
+		queueCap: I64,
+		batchMaxBytes: I64,
+		policy: smart_socket.BackpressurePolicy,
+	) -> SmartTransportOptions {
+		var next = self
+		next.writeQueueCap = queueCap
+		next.writeBatchMaxBytes = batchMaxBytes
+		next.backpressure = policy
+		next
+	}
+
+	/// Returns a copy configured with idle scanner thresholds for `MqttHeartbeatPlugin`.
+	pub fun WithIdleTimeouts(self, readIdleMs: I64, writeIdleMs: I64, idleScanMs: I64) -> SmartTransportOptions {
+		var next = self
+		next.readIdleMs = readIdleMs
+		next.writeIdleMs = writeIdleMs
+		next.idleScanMs = idleScanMs
+		next
+	}
+
+	/// Converts these options into `smart_socket.ServerOptions`.
+	pub fun ToServerOptions(self) -> smart_socket.ServerOptions {
+		smart_socket.ServerOptions{
+			readBufferBytes: self.readBufferBytes
+			maxReadBufferBytes: self.maxReadBufferBytes
+			writeQueueCap: self.writeQueueCap
+			writeBatchMaxBytes: self.writeBatchMaxBytes
+			maxSessions: self.maxSessions
+			readIdleMs: self.readIdleMs
+			writeIdleMs: self.writeIdleMs
+			idleScanMs: self.idleScanMs
+			backpressure: self.backpressure
+			noDelay: self.noDelay
+			tlsServer: .None
+		}
+	}
+}
+
+fun EffectiveMqttMaxPacket(maxPacketSize: I64) -> I64 {
+	if maxPacketSize > 0 && maxPacketSize <= MAX_VAR_INT {
+		maxPacketSize
+	} else {
+		DEFAULT_MAX_PACKET_SIZE
+	}
+}
+
+fun MapSocketError(e: smart_socket.SocketError) -> MqttError {
+	match e.kind {
+		.Protocol => MqttError.Protocol("mqtt smart-socket: " + e.ToString())
+		.LimitExceeded => MqttError.Protocol("mqtt smart-socket: " + e.ToString())
+		.Closed => MqttError.Closed("mqtt smart-socket: " + e.ToString())
+		.InvalidInput => MqttError.InvalidArgument("mqtt smart-socket: " + e.ToString())
+		.InvalidConfig => MqttError.InvalidArgument("mqtt smart-socket: " + e.ToString())
+		_ => MqttError.Io("mqtt smart-socket: " + e.ToString())
+	}
+}
+
+/// Probes an MQTT Variable Byte Integer starting at offset `1` directly on a read-only slice.
+/// Returns `.Ok(.None)` if truncated, `.Ok(.Some(.(value, bytesRead)))` when complete.
+fun ProbeVarIntSlice(slice: Slice[U8]) -> ?struct(I64, I64) ! smart_socket.SocketError {
+	var multiplier: I64 = 1
+	var value: I64 = 0
+	var count: I64 = 0
+	var pos: I64 = 1
+	let n = slice.Len()
+	for true {
+		if pos >= n {
+			return .Ok(.None)
+		}
+		let b = slice[pos] as I64
+		pos += 1
+		count += 1
+		if count > 1 && b == 0 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "mqtt: non-minimal variable byte integer encoding"))
+		}
+		value += (b & 127) * multiplier
+		if (b & 128) == 0 {
+			return .Ok(.Some(.(value, count)))
+		}
+		if count >= 4 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "mqtt: malformed variable byte integer (> 4 bytes)"))
+		}
+		multiplier *= 128
+	}
+	.Err(smart_socket.SocketError.New(.Protocol, "mqtt: malformed variable byte integer"))
+}
+
+/// Returns a `smart_socket.Protocol[Packet]` decoding MQTT 3.1.1 / 5.0 control packets directly
+/// on `smart_socket.ReadBuffer` zero-copy slices with fail-fast `maxPacketSize` enforcement.
+pub fun MqttProtocol(protocol: ProtocolVersion, maxPacketSize: I64) -> smart_socket.Protocol[Packet] {
+	let cap = EffectiveMqttMaxPacket(maxPacketSize)
+	smart_socket.Protocol[Packet]{
+		decode: (var buf) => {
+			let rem = buf.ReadableLen()
+			if rem < 2 {
+				return .Ok(.None)
+			}
+			let slice = buf.ReadableSlice()
+			let headerByte = slice[0]
+			// Zero-allocation fast path for 2-byte PINGREQ / PINGRESP frames.
+			if headerByte == 0xC0u8 && slice[1] == 0u8 {
+				buf.Consume(2)
+				return .Ok(.Some(.PingReq))
+			}
+			if headerByte == 0xD0u8 && slice[1] == 0u8 {
+				buf.Consume(2)
+				return .Ok(.Some(.PingResp))
+			}
+			let viOpt = try ProbeVarIntSlice(slice)
+			let .(remLen, viBytes) = match viOpt {
+				.Some(pair) => pair
+				.None => return .Ok(.None)
+			}
+			if remLen > cap {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"mqtt: packet remaining length " + remLen.ToString() + " exceeds maxPacketSize " + cap.ToString(),
+				))
+			}
+			let bodyStart = 1 + viBytes
+			let totalLen = bodyStart + remLen
+			if rem < totalLen {
+				return .Ok(.None)
+			}
+			let bodyBuf = List[U8].WithCapacity(remLen)
+			if remLen > 0 {
+				bodyBuf.AppendSlice(buf.PeekSlice(bodyStart, totalLen))
+			}
+			let pkt = match DecodePacketBody(headerByte, bodyBuf, 0, remLen, protocol) {
+				.Ok(p) => p
+				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			}
+			buf.Consume(totalLen)
+			.Ok(.Some(pkt))
+		}
+		encode: (pkt, var out) => {
+			let wire = match EncodePacket(pkt, protocol) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			}
+			if wire.Len() > cap + 5 {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "mqtt: encoded packet exceeds maxPacketSize"))
+			}
+			out.AppendSlice(wire.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// Encodes a single MQTT `Packet` once into an immutable `smart_socket.SharedBytes`.
+pub fun EncodeMqttPacketShared(pkt: Packet, protocol: ProtocolVersion) -> smart_socket.SharedBytes ! MqttError {
+	var wire = try EncodePacket(pkt, protocol)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Encodes an MQTT `PUBLISH` packet once into an immutable `smart_socket.SharedBytes`
+/// for zero-copy broker fan-out or client publishing.
+pub fun EncodeMqttPublishShared(
+	topic: String,
+	payload: List[U8],
+	qos: QoS,
+	retain: Bool,
+	packetId: U16,
+	protocol: ProtocolVersion,
+) -> smart_socket.SharedBytes ! MqttError {
+	let pkt = Packet.Publish(PublishPacket{
+		dup: false
+		qos: qos
+		retain: retain
+		topic: topic
+		packetId: packetId
+		payload: payload
+		properties: []
+	})
+	EncodeMqttPacketShared(pkt, protocol)
+}
+
+/// Coalesces multiple MQTT packets into a single immutable `smart_socket.SharedBytes` batch.
+pub fun EncodeMqttBatchShared(
+	packets: List[Packet],
+	protocol: ProtocolVersion,
+) -> smart_socket.SharedBytes ! MqttError {
+	var out = List[U8].WithCapacity(packets.Len() * 32)
+	var i: I64 = 0
+	for i < packets.Len() {
+		let wire = try EncodePacket(packets[i], protocol)
+		out.AppendSlice(wire.AsSlice())
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var out))
+}
+
+/// Returns an immutable 2-byte MQTT `PINGREQ` (`[0xC0, 0x00]`) wrapped as `SharedBytes`.
+pub fun EncodeMqttPingReqShared() -> smart_socket.SharedBytes {
+	var ping: List[U8] = [0xC0u8, 0x00u8]
+	smart_socket.SharedBytes.FromOwned(var ping)
+}
+
+/// Enqueues a pre-encoded `SharedBytes` MQTT packet or batch onto `session` with zero copies.
+pub fun WriteMqttShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! MqttError {
+	match session.WriteShared(shared) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Broadcasts a single immutable `SharedBytes` MQTT packet to all `sessions` with zero copies.
+/// Returns the number of sessions that successfully enqueued the payload.
+pub fun BroadcastMqttShared(sessions: List[smart_socket.Session], shared: smart_socket.SharedBytes) -> I64 {
+	var delivered: I64 = 0
+	var i: I64 = 0
+	for i < sessions.Len() {
+		match sessions[i].WriteShared(shared) {
+			.Ok(_) => {
+				delivered += 1
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	delivered
+}
+
+/// Creates a `smart_socket.HeartPlugin[Packet]` emitting MQTT `PINGREQ` (`SharedBytes`)
+/// on `ReadIdle` and optionally filtering incoming `.PingResp` packets.
+pub fun MqttHeartbeatPlugin(intervalMs: I64, timeoutMs: I64, filterPingResp: Bool) -> smart_socket.HeartPlugin[Packet] {
+	let ping = EncodeMqttPingReqShared()
+	let base = smart_socket.HeartPlugin[Packet].New(intervalMs, timeoutMs) { sess =>
+		_ = sess.WriteShared(ping)
+	}
+	if filterPingResp {
+		base.WithResponseFilter { pkt =>
+			match pkt {
+				.PingResp => true
+				_ => false
+			}
+		}
+	} else {
+		base
+	}
+}
+
+/// Wraps an established pure-Lin TLS 1.3 `tls.TlsStream` as a `smart_socket.CustomTransport`.
+pub fun WrapTlsCustomTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let boxStream = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*boxStream).ReadTyped(maxBytes) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						dst.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(err) => match err.kind {
+					.Timeout => .Err(smart_socket.SocketError.New(.Timeout, err.ToString()))
+					.Closed => .Ok(0)
+					_ => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+				}
+			}
+		}
+		writeAll: (data) => {
+			let copy = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				copy.AppendSlice(data)
+			}
+			match (*boxStream).WriteAllTyped(copy) {
+				.Ok(_) => .Ok(.())
+				.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*boxStream).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*boxStream).Close() }
+	}
+}
+
+/// Wraps an existing MQTT `Transport` (`.Plain` or `.Tls`) as a `smart_socket.CustomTransport`.
+pub fun WrapMqttTransportCustom(transport: Transport) -> smart_socket.CustomTransport {
+	let trBox = box transport
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*trBox).ReadInto(dst, maxBytes) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Io, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*trBox).WriteAll(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*trBox).SetReadTimeoutMs(ms) }
+		close: () => { (*trBox).Close() }
+	}
+}
+
+/// Installs a pure-Lin TLS 1.3 handshake adapter onto a `smart_socket.QuickServer[Packet]`.
+pub fun WithMqttTlsServer(
+	server: smart_socket.QuickServer[Packet],
+	cfg: tls.TlsServerConfig,
+) -> smart_socket.QuickServer[Packet] {
+	server.WithTransportAdapter { tcp =>
+		match tls.TlsServer.AcceptTyped(tcp, cfg) {
+			.Ok(ts) => .Ok(WrapTlsCustomTransport(ts))
+			.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+		}
+	}
+}
+
+/// High-level MQTT broker/server endpoint backed by `smart_socket.QuickServer[Packet]`.
+pub struct SmartMqttServer {
+	inner: smart_socket.QuickServer[Packet]
+	protocol: ProtocolVersion
+}
+
+def SmartMqttServer {
+	/// Creates a `SmartMqttServer` using `opts` and `processor`.
+	pub fun New(opts: SmartTransportOptions, processor: smart_socket.MessageProcessor[Packet]) -> SmartMqttServer {
+		let proto = MqttProtocol(opts.protocol, opts.maxPacketSize)
+		let srv = smart_socket.QuickServer[Packet]
+			.New(proto, processor)
+			.WithOptions(opts.ToServerOptions())
+		SmartMqttServer{ inner: srv; protocol: opts.protocol }
+	}
+
+	/// Enables pure-Lin TLS 1.3 via `smart_socket.CustomTransport`.
+	pub fun WithTls(self, cfg: tls.TlsServerConfig) -> SmartMqttServer {
+		SmartMqttServer{ inner: WithMqttTlsServer(self.inner, cfg); protocol: self.protocol }
+	}
+
+	/// Appends a `smart_socket.Plugin[Packet]` (e.g., `MqttHeartbeatPlugin`).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[Packet]) -> SmartMqttServer {
+		SmartMqttServer{ inner: self.inner.AddPlugin(plugin); protocol: self.protocol }
+	}
+
+	/// Binds on `host:port` (pass `0u16` for an ephemeral port) and starts accepting connections.
+	pub fun Start(var self, host: String, port: U16) -> U16 ! MqttError {
+		match self.inner.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapSocketError(e))
+		}
+		match self.inner.Start() {
+			.Ok(_) => .Ok(self.inner.Port())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Returns a zero-allocation snapshot of server counters.
+	pub fun Monitor(self) -> smart_socket.MonitorSnapshot {
+		self.inner.Monitor()
+	}
+
+	/// Gracefully stops accepting connections and shuts down active sessions.
+	pub fun Shutdown(var self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// High-level MQTT packet client backed by `smart_socket.QuickClient[Packet]`.
+pub struct SmartMqttClient {
+	client: smart_socket.QuickClient[Packet]
+	session: ?smart_socket.Session
+	rxCh: Channel[Packet]
+	protocol: ProtocolVersion
+}
+
+def SmartMqttClient {
+	/// Creates a `SmartMqttClient` with bounded inbound `Packet` channel capacity `rxCap`.
+	pub fun New(opts: SmartTransportOptions, rxCap: I64) -> SmartMqttClient {
+		let cap = if rxCap > 0 { rxCap } else { 64 }
+		let rxCh = Channel[Packet].New(cap)
+		let proto = MqttProtocol(opts.protocol, opts.maxPacketSize)
+		let proc = smart_socket.MessageProcessor[Packet].FromHandler { _s, pkt =>
+			_ = rxCh.TrySend(pkt)
+		}
+		let cli = smart_socket.QuickClient[Packet]
+			.New(proto, proc)
+			.WithOptions(opts.ToServerOptions())
+		SmartMqttClient{
+			client: cli
+			session: .None
+			rxCh: rxCh
+			protocol: opts.protocol
+		}
+	}
+
+	/// Appends a `smart_socket.Plugin[Packet]` (e.g., `MqttHeartbeatPlugin`).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[Packet]) -> SmartMqttClient {
+		SmartMqttClient{
+			client: self.client.AddPlugin(plugin)
+			session: self.session
+			rxCh: self.rxCh
+			protocol: self.protocol
+		}
+	}
+
+	/// Connects to an MQTT broker address (`"host:port"`).
+	pub fun Connect(var self, addr: String) -> Unit ! MqttError {
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Returns the active `smart_socket.Session`, if connected.
+	pub fun Session(self) -> ?smart_socket.Session {
+		self.session
+	}
+
+	/// Encodes and sends a single MQTT `Packet` via zero-copy `WriteOwned`.
+	pub fun SendPacket(self, pkt: Packet) -> Unit ! MqttError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MqttError.Closed("mqtt smart-client not connected"))
+		}
+		var wire = try EncodePacket(pkt, self.protocol)
+		match sess.WriteOwned(var wire) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Enqueues a pre-encoded `SharedBytes` MQTT packet or batch with zero copies.
+	pub fun SendShared(self, shared: smart_socket.SharedBytes) -> Unit ! MqttError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MqttError.Closed("mqtt smart-client not connected"))
+		}
+		WriteMqttShared(sess, shared)
+	}
+
+	/// Waits until all queued outbound writes have been flushed to the socket.
+	pub fun Flush(self, timeoutMs: I64) -> Unit ! MqttError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MqttError.Closed("mqtt smart-client not connected"))
+		}
+		match sess.Flush(timeoutMs) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Waits up to `timeoutMs` for the next decoded MQTT `Packet`.
+	pub fun RecvPacket(self, timeoutMs: I64) -> Packet ! MqttError {
+		match self.rxCh.RecvTimeoutMs(timeoutMs) {
+			.Ok(pkt) => .Ok(pkt)
+			.Empty => .Err(MqttError.Io("mqtt smart-client: timed out waiting for packet"))
+			.Closed => .Err(MqttError.Closed("mqtt smart-client: inbound channel closed"))
+		}
+	}
+
+	/// Closes the client immediately and joins background I/O coroutines.
+	pub fun Close(var self) {
+		self.client.Close()
+		self.session = .None
+	}
+
+	/// Gracefully drains outbound writes before closing.
+	pub fun CloseGraceful(var self) {
+		self.client.CloseGraceful()
+		self.session = .None
+	}
+}
+
+/// Runs a client-side `CustomTransport` (such as a verified TLS 1.3 `TlsStream`)
+/// through the `smart_socket` MQTT framing loop.
+pub fun RunMqttCustomSession(
+	session: smart_socket.Session,
+	transport: smart_socket.CustomTransport,
+	opts: SmartTransportOptions,
+	plugins: List[smart_socket.Plugin[Packet]],
+	processor: smart_socket.MessageProcessor[Packet],
+) {
+	smart_socket.RunCustomSession[Packet](
+		session,
+		transport,
+		opts.ToServerOptions(),
+		MqttProtocol(opts.protocol, opts.maxPacketSize),
+		plugins,
+		processor,
+	)
+}

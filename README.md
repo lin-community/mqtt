@@ -22,7 +22,11 @@ Pure-Lin MQTT 3.1.1 and MQTT 5.0 packet codec and TCP/TLS 1.3 client library bui
   - TLS 1.3 (`tlsEnabled = true`) verifies the server certificate chain and hostname by default; handshake or verification failures are rejected and never downgrade to plaintext. Supports custom `rootCaPem` and `serverName`.
   - IPv4 and IPv6 (`::1`) loopback support.
 - **Pure Lin Ecosystem**
-  - Pure Lin only (`std.net` + pure-Lin `lin-community/tls >=0.5.0`); full offline test suite including in-process local TCP and TLS 1.3 mock MQTT brokers.
+  - Pure Lin only (`std.net` + pure-Lin `lin-community/tls >=0.5.0` + `lin-community/smart-socket ^0.2.3`); full offline test suite including in-process local TCP and TLS 1.3 mock MQTT brokers.
+- **`smart-socket ^0.2.3` High-Performance Transport Adapter** (`src/smart_transport.lin`, `@file:When(BuildTarget.HAS_NET)`)
+  - `MqttProtocol(protocol, maxPacketSize)` implementing `smart_socket.Protocol[Packet]` with zero-copy `ReadBuffer` Variable Byte Integer probing, 2-byte `PINGREQ`/`PINGRESP` fast paths, and fail-fast packet size guards.
+  - Immutable `SharedBytes` zero-copy packet/batch publishing and multi-session fan-out (`EncodeMqttPacketShared`, `EncodeMqttPublishShared`, `EncodeMqttBatchShared`, `WriteMqttShared`, `BroadcastMqttShared`).
+  - Idle `PINGREQ` heartbeat plugin (`MqttHeartbeatPlugin`), bounded backpressure (`SmartTransportOptions`), TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithMqttTlsServer`), and `SmartMqttServer` / `SmartMqttClient`.
 
 ## Installation
 

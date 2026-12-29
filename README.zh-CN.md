@@ -22,7 +22,11 @@
   - TLS 1.3（`tlsEnabled = true`）默认校验服务端证书链与主机名；握手或校验失败直接拒绝，绝不降级明文。支持自定义 `rootCaPem` 与 `serverName`。
   - 支持 IPv4 与 IPv6（`::1`）回环地址。
 - **纯 Lin 生态**
-  - 纯 Lin 实现（`std.net` + 纯 Lin `lin-community/tls >=0.5.0`），自带包含进程内 TCP 与 TLS 1.3 模拟 MQTT Broker 的完整离线测试套件。
+  - 纯 Lin 实现（`std.net` + 纯 Lin `lin-community/tls >=0.5.0` + `lin-community/smart-socket ^0.2.3`），自带包含进程内 TCP 与 TLS 1.3 模拟 MQTT Broker 的完整离线测试套件。
+- **`smart-socket ^0.2.3` 高性能传输适配器**（`src/smart_transport.lin`，`@file:When(BuildTarget.HAS_NET)`）
+  - `MqttProtocol(protocol, maxPacketSize)` 实现 `smart_socket.Protocol[Packet]`，支持 `ReadBuffer` 零拷贝可变字节整数探测、2 字节 `PINGREQ`/`PINGRESP` 快速路径与超限包提前拦截。
+  - 提供基于 `SharedBytes` 的零拷贝报文/批量发布与多会话扇出广播（`EncodeMqttPacketShared`、`EncodeMqttPublishShared`、`EncodeMqttBatchShared`、`WriteMqttShared`、`BroadcastMqttShared`）。
+  - 内置空闲 `PINGREQ` 心跳插件（`MqttHeartbeatPlugin`）、有界背压配置（`SmartTransportOptions`）、TLS 1.3 `CustomTransport` 钩子（`WrapTlsCustomTransport`、`WithMqttTlsServer`）及 `SmartMqttServer` / `SmartMqttClient`。
 
 ## 安装
 

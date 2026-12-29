@@ -1,0 +1,355 @@
+//! Live loopback E2E, zero-copy ReadBuffer VarInt framing, SharedBytes publish/batch/fan-out,
+//! idle PINGREQ heartbeat/backpressure, TLS CustomTransport, and benchmark tests for `mqtt`'s
+//! `smart-socket` adapter.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.testing
+import tls
+
+fun MustMqttSocketOk(res: Unit ! smart_socket.SocketError, ctx: String) {
+	match res {
+		.Ok(_) => {}
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+fun MustDecodeMqtt(res: ?Packet ! smart_socket.SocketError, ctx: String) -> ?Packet {
+	match res {
+		.Ok(opt) => opt
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+@Test
+fun TestSmartMqttProtocolFramingAndLimits() {
+	let proto = MqttProtocol(.V311, 64)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	let p1 = Packet.Publish(PublishPacket.FromString("sensors/temp", "23.5", .AtMostOnce, false, 0 as U16))
+	let p2 = Packet.PingReq
+
+	var wire = List[U8].New()
+	MustMqttSocketOk(enc(p1, var wire), "encode p1")
+	MustMqttSocketOk(enc(p2, var wire), "encode p2")
+
+	// Feed 1 byte -> incomplete without advancing cursor.
+	var rb = smart_socket.ReadBuffer.New(128, 4096)
+	MustMqttSocketOk(rb.Append(wire.AsSlice()[0..1]), "append 1 byte")
+	Assert(
+		match MustDecodeMqtt(dec(var rb), "decode 1 byte") {
+			.None => true
+			.Some(_) => false
+		},
+		"expected incomplete packet on 1 byte",
+	)
+	Assert(rb.ReadPos() == 0, "cursor must stay at 0 on partial packet")
+
+	// Feed partial body -> still incomplete.
+	MustMqttSocketOk(rb.Append(wire.AsSlice()[1..6]), "append partial body")
+	Assert(
+		match MustDecodeMqtt(dec(var rb), "decode partial body") {
+			.None => true
+			.Some(_) => false
+		},
+		"expected incomplete packet mid-body",
+	)
+	Assert(rb.ReadPos() == 0, "cursor must stay at 0 mid-body")
+
+	// Feed remaining bytes containing end of PUBLISH + sticky PINGREQ.
+	MustMqttSocketOk(rb.Append(wire.AsSlice()[6..wire.Len()]), "append rest")
+	match MustDecodeMqtt(dec(var rb), "decode PUBLISH") {
+		.Some(.Publish(pubPkt)) => {
+			Assert(pubPkt.topic == "sensors/temp" && pubPkt.PayloadString() == "23.5", "PUBLISH mismatch")
+		}
+		_ => panic "expected PUBLISH packet"
+	}
+	match MustDecodeMqtt(dec(var rb), "decode PINGREQ") {
+		.Some(.PingReq) => {}
+		_ => panic "expected sticky PINGREQ packet"
+	}
+	Assert(rb.ReadableLen() == 0, "buffer should be completely drained")
+
+	// Oversize Remaining Length (> 64) must fail fast with LimitExceeded before body arrives.
+	var rbBig = smart_socket.ReadBuffer.New(64, 4096)
+	let bigHdr: List[U8] = [0x30u8, 100u8]
+	MustMqttSocketOk(rbBig.Append(bigHdr.AsSlice()), "append big hdr")
+	let isLimit = match dec(var rbBig) {
+		.Err(e) => e.kind == .LimitExceeded
+		.Ok(_) => false
+	}
+	Assert(isLimit, "expected LimitExceeded for remaining length > maxPacketSize")
+
+	// Malformed 5-byte varint fails fast with Protocol error.
+	var rbBad = smart_socket.ReadBuffer.New(64, 4096)
+	let badVi: List[U8] = [0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8]
+	MustMqttSocketOk(rbBad.Append(badVi.AsSlice()), "append bad varint")
+	let isProto = match dec(var rbBad) {
+		.Err(e) => e.kind == .Protocol
+		.Ok(_) => false
+	}
+	Assert(isProto, "expected Protocol error for >4 byte varint")
+}
+
+@Test
+fun TestSmartMqttLoopbackSharedPublishAndFanout() {
+	let opts = SmartTransportOptions.Default()
+	let sessionsMu = Mutex[List[smart_socket.Session]].New(List[smart_socket.Session].New())
+
+	let proc = smart_socket.MessageProcessor[Packet]{
+		process: (sess, pkt) => {
+			match pkt {
+				.Publish(p) => {
+					match EncodeMqttPublishShared(p.topic, p.payload, p.qos, p.retain, p.packetId, opts.protocol) {
+						.Ok(sh) => {
+							let targets = sessionsMu.With { list =>
+								let out = List[smart_socket.Session].WithCapacity((*list).Len())
+								var i: I64 = 0
+								for i < (*list).Len() {
+									out.Push((*list)[i])
+									i += 1
+								}
+								out
+							}
+							_ = BroadcastMqttShared(targets, sh)
+						}
+						.Err(_) => {}
+					}
+				}
+				.PingReq => {
+					let resp: List[U8] = [0xD0u8, 0x00u8]
+					_ = sess.Write(resp.AsSlice())
+				}
+				_ => {}
+			}
+		}
+		onStateEvent: (sess, ev) => match ev {
+			.NewSession => {
+				sessionsMu.With { list => (*list).Push(sess) }
+			}
+			_ => {}
+		}
+	}
+
+	var server = SmartMqttServer.New(opts, proc)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("mqtt server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	let addr = "127.0.0.1:" + (port as I64).ToString()
+	var c1 = SmartMqttClient.New(opts, 32)
+	var c2 = SmartMqttClient.New(opts, 32)
+	match c1.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c1 connect failed: " + e.ToString())
+	}
+	match c2.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 connect failed: " + e.ToString())
+	}
+	defer {
+		c1.Close()
+		c2.Close()
+	}
+
+	// Barrier PINGREQ/PINGRESP on c2 so both sessions are registered in sessionsMu.
+	match c2.SendPacket(.PingReq) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 pingreq failed: " + e.ToString())
+	}
+	match c2.RecvPacket(2_000) {
+		.Ok(.PingResp) => {}
+		_ => panic "expected PINGRESP for c2"
+	}
+
+	// Coalesced SharedBytes batch of 2 PUBLISH packets sent by c1 -> broadcast to c1 & c2.
+	let batch: List[Packet] = [
+		.Publish(PublishPacket.FromString("telemetry/cpu", "42%", .AtMostOnce, false, 0 as U16)),
+		.Publish(PublishPacket.FromString("telemetry/mem", "68%", .AtMostOnce, false, 0 as U16)),
+	]
+	let batchShared = match EncodeMqttBatchShared(batch, opts.protocol) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("batch encode failed: " + e.ToString())
+	}
+	match c1.SendShared(batchShared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("send shared batch failed: " + e.ToString())
+	}
+	match c1.Flush(2_000) {
+		.Ok(_) => {}
+		.Err(e) => panic ("flush failed: " + e.ToString())
+	}
+
+	match c1.RecvPacket(2_000) {
+		.Ok(.Publish(p)) => Assert(p.topic == "telemetry/cpu" && p.PayloadString() == "42%", "c1 pkt1 mismatch")
+		_ => panic "expected c1 pkt1"
+	}
+	match c1.RecvPacket(2_000) {
+		.Ok(.Publish(p)) => Assert(p.topic == "telemetry/mem" && p.PayloadString() == "68%", "c1 pkt2 mismatch")
+		_ => panic "expected c1 pkt2"
+	}
+	match c2.RecvPacket(2_000) {
+		.Ok(.Publish(p)) => Assert(p.topic == "telemetry/cpu" && p.PayloadString() == "42%", "c2 fanout pkt1 mismatch")
+		_ => panic "expected c2 fanout pkt1"
+	}
+	match c2.RecvPacket(2_000) {
+		.Ok(.Publish(p)) => Assert(p.topic == "telemetry/mem" && p.PayloadString() == "68%", "c2 fanout pkt2 mismatch")
+		_ => panic "expected c2 fanout pkt2"
+	}
+}
+
+@Test
+fun TestSmartMqttHeartbeatAndBackpressure() {
+	let srvOpts = SmartTransportOptions.Default()
+		.WithIdleTimeouts(40, 0, 15)
+		.WithBackpressure(2, 4096, .DropNewest)
+	let hbPlugin = MqttHeartbeatPlugin(40, 5_000, true)
+
+	let proc = smart_socket.MessageProcessor[Packet].FromHandler { _s, _pkt =>
+		{
+		}
+	}
+	var server = SmartMqttServer.New(srvOpts, proc).AddPlugin(hbPlugin.AsPlugin())
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("mqtt hb server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cli = SmartMqttClient.New(SmartTransportOptions.Default(), 16)
+	match cli.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => panic ("mqtt hb client connect failed: " + e.ToString())
+	}
+	defer {
+		cli.Close()
+	}
+
+	// Idle client receives ReadIdle-triggered PINGREQ from server.
+	match cli.RecvPacket(2_000) {
+		.Ok(.PingReq) => {}
+		_ => panic "expected idle PINGREQ packet"
+	}
+
+	// Backpressure DropNewest check.
+	let pingShared = EncodeMqttPingReqShared()
+	let bpSess = smart_socket.Session.New(66, "127.0.0.1:0", false, srvOpts.ToServerOptions(), .None, .None)
+	MustMqttSocketOk(bpSess.WriteShared(pingShared), "bp write 1")
+	MustMqttSocketOk(bpSess.WriteShared(pingShared), "bp write 2")
+	let dropped = match bpSess.WriteShared(pingShared) {
+		.Err(e) => e.kind == .Backpressure
+		.Ok(_) => false
+	}
+	Assert(dropped, "expected Backpressure error when queueCap=2 is full")
+	Assert(bpSess.DroppedWrites() == 1, "expected DroppedWrites == 1")
+}
+
+@Test
+fun TestSmartMqttTlsCustomTransportLoopback() {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => panic ("self-signed cert failed: " + e.ToString())
+	}
+	let opts = SmartTransportOptions.Default().WithProtocol(.V5)
+	let proc = smart_socket.MessageProcessor[Packet].FromHandler { sess, pkt =>
+		match EncodeMqttPacketShared(pkt, opts.protocol) {
+			.Ok(sh) => {
+				_ = sess.WriteShared(sh)
+			}
+			.Err(_) => {}
+		}
+	}
+	var server = SmartMqttServer.New(opts, proc).WithTls(srvTlsCfg)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("mqtt tls server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	cliTlsCfg.insecureSkipVerify = true
+	let tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => panic ("tls tcp connect failed: " + e.ToString())
+	}
+	let tlsStream = match tls.TlsClient.HandshakeTyped(tcp, "localhost", cliTlsCfg) {
+		.Ok(ts) => ts
+		.Err(e) => panic ("tls handshake failed: " + e.ToString())
+	}
+
+	let rxCh = Channel[Packet].New(8)
+	let customTr = WrapTlsCustomTransport(tlsStream)
+	let cliSess = smart_socket.Session.New(1, "127.0.0.1", true, opts.ToServerOptions(), .None, .None)
+	let cliProc = smart_socket.MessageProcessor[Packet].FromHandler { _s, pkt =>
+		_ = rxCh.TrySend(pkt)
+	}
+	let runner = spawn {
+		RunMqttCustomSession(cliSess, customTr, opts, List[smart_socket.Plugin[Packet]].New(), cliProc)
+	}
+
+	let pubShared = match EncodeMqttPublishShared("tls/mqtt/v5", StringToBytes("tls-mqtt-ok"), .AtLeastOnce, false, 11 as U16, .V5) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("mqtt pub encode failed: " + e.ToString())
+	}
+	match WriteMqttShared(cliSess, pubShared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("tls write failed: " + e.ToString())
+	}
+
+	match rxCh.RecvTimeoutMs(3_000) {
+		.Ok(.Publish(p)) => Assert(
+			p.topic == "tls/mqtt/v5" && p.PayloadString() == "tls-mqtt-ok" && p.packetId == 11 as U16,
+			"TLS MQTT echo mismatch",
+		)
+		_ => panic "timed out waiting for TLS MQTT echo"
+	}
+	cliSess.Close(true)
+	_ = runner.Join()
+}
+
+@Bench
+fun BenchSmartMqttReadBufferDecodeAndSharedBytes(b: ^testing.Bench) {
+	let proto = MqttProtocol(.V311, DEFAULT_MAX_PACKET_SIZE)
+	let dec = proto.decode
+	let payload = StringToBytes("0123456789abcdef0123456789abcdef")
+	let shared = match EncodeMqttPublishShared("bench/mqtt/smart", payload, .AtLeastOnce, false, 7 as U16, .V311) {
+		.Ok(sh) => sh
+		.Err(_) => panic "bench encode failed"
+	}
+	let wire = shared.AsSlice()
+
+	b.Run("readbuffer_decode") { sb =>
+		sb.SetBytes(wire.Len())
+		let rb = box smart_socket.ReadBuffer.New(256, 4096)
+		sb.Iter { =>
+			(*rb).Clear()
+			_ = (*rb).Append(wire)
+			match dec(var *rb) {
+				.Ok(.Some(.Publish(p))) => sb.Keep(p.payload.Len())
+				_ => sb.Keep(0)
+			}
+		}
+	}
+
+	b.Run("shared_bytes_publish") { sb =>
+		sb.SetBytes(payload.Len())
+		sb.Iter { =>
+			match EncodeMqttPublishShared("bench/mqtt/smart", payload, .AtLeastOnce, false, 7 as U16, .V311) {
+				.Ok(sh) => sb.Keep(sh.Len())
+				.Err(_) => sb.Keep(0)
+			}
+		}
+	}
+}
