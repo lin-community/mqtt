@@ -282,3 +282,74 @@ fun TestMqttConcurrentTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 200 * 4)
 }
+
+@Test
+fun TestMqttZeroAllocEncodeIntoAndPublishSpan(t: ^testing.Test) {
+	// 1. EncodePublishInto & EncodePacketInto match EncodePacket byte-for-byte for 3.1.1 and 5.0.
+	let pub311 = PublishPacket{
+		dup: false
+		qos: .AtLeastOnce
+		retain: true
+		topic: "sensors/zone-a/temp"
+		packetId: 19 as U16
+		payload: StringToBytes("24.75C")
+		properties: []
+	}
+	let outBuf = List[U8].WithCapacity(128)
+	t.AssertOk(EncodePublishInto(pub311, .V311, outBuf))
+	let ref311 = t.AssertOk(EncodePacket(.Publish(pub311), .V311))
+	t.Assert(outBuf.AsSlice() == ref311.AsSlice(), "EncodePublishInto 3.1.1 parity")
+
+	// 2. DecodePublishSpan zero-alloc parse & exact topic/payload spans (3.1.1).
+	let sp311 = t.AssertOk(DecodePublishSpan(outBuf.AsSlice(), 0, .V311))
+	t.Assert(!sp311.dup && sp311.retain && sp311.qos == .AtLeastOnce)
+	t.Equal(sp311.packetId as I64, 19)
+	t.Equal(String.FromBytes(outBuf[sp311.topicStart..sp311.topicStart + sp311.topicLen]), "sensors/zone-a/temp")
+	t.Equal(String.FromBytes(outBuf[sp311.payloadStart..sp311.payloadStart + sp311.payloadLen]), "24.75C")
+	t.Equal(sp311.nextPos, outBuf.Len())
+
+	// 3. MQTT 5.0 with empty properties and with User properties.
+	outBuf.Clear()
+	t.AssertOk(EncodePublishInto(pub311, .V5, outBuf))
+	let spV5Empty = t.AssertOk(DecodePublishSpan(outBuf.AsSlice(), 0, .V5))
+	t.Equal(String.FromBytes(outBuf[spV5Empty.payloadStart..spV5Empty.payloadStart + spV5Empty.payloadLen]), "24.75C")
+
+	let pubV5Props = PublishPacket{
+		dup: false
+		qos: .AtMostOnce
+		retain: false
+		topic: "events/v5"
+		packetId: 0 as U16
+		payload: StringToBytes("ok-v5")
+		properties: [Property.User("env", "prod")]
+	}
+	outBuf.Clear()
+	t.AssertOk(EncodePacketInto(.Publish(pubV5Props), .V5, outBuf))
+	let spV5Props = t.AssertOk(DecodePublishSpan(outBuf.AsSlice(), 0, .V5))
+	t.Equal(String.FromBytes(outBuf[spV5Props.topicStart..spV5Props.topicStart + spV5Props.topicLen]), "events/v5")
+	t.Equal(String.FromBytes(outBuf[spV5Props.payloadStart..spV5Props.payloadStart + spV5Props.payloadLen]), "ok-v5")
+
+	// 4. Fail-closed rejections in DecodePublishSpan (QoS 3, DUP on QoS 0, packetId=0, wildcard topic, truncated, wrong type).
+	t.Assert(DecodePublishSpan([0x36u8, 0x05u8, 0x00u8, 0x01u8, b'a', 0x00u8, 0x01u8].AsSlice(), 0, .V311).IsErr())
+	t.Assert(DecodePublishSpan([0x38u8, 0x03u8, 0x00u8, 0x01u8, b'a'].AsSlice(), 0, .V311).IsErr())
+	t.Assert(DecodePublishSpan([0x32u8, 0x05u8, 0x00u8, 0x01u8, b'a', 0x00u8, 0x00u8].AsSlice(), 0, .V311).IsErr())
+	t.Assert(DecodePublishSpan([0x30u8, 0x04u8, 0x00u8, 0x02u8, b'a', b'#'].AsSlice(), 0, .V311).IsErr())
+	t.Assert(DecodePublishSpan([0xC0u8, 0x00u8].AsSlice(), 0, .V311).IsErr(), "non-PUBLISH must fail")
+	t.Assert(DecodePublishSpan(outBuf[0..outBuf.Len() - 1], 0, .V5).IsErr(), "truncated PUBLISH must fail")
+
+	// 5. DecodePacketSlice & Decoder.FeedSlice round-trip.
+	let decPkt = t.AssertOk(DecodePacketSlice(ref311.AsSlice(), .V311))
+	match decPkt {
+		.Publish(p) => {
+			t.Equal(p.topic, "sensors/zone-a/temp")
+			t.Equal(p.PayloadString(), "24.75C")
+		}
+		_ => t.Fail("expected Publish")
+	}
+	var dec = Decoder.New(.V311)
+	dec.FeedSlice(ref311.AsSlice())
+	match t.AssertOk(dec.DecodeNext()) {
+		.Some(.Publish(p)) => t.Equal(p.PayloadString(), "24.75C")
+		_ => t.Fail("expected Publish from FeedSlice")
+	}
+}

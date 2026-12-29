@@ -171,11 +171,7 @@ pub fun MqttProtocol(protocol: ProtocolVersion, maxPacketSize: I64) -> smart_soc
 			if rem < totalLen {
 				return .Ok(.None)
 			}
-			let bodyBuf = List[U8].WithCapacity(remLen)
-			if remLen > 0 {
-				bodyBuf.AppendSlice(buf.PeekSlice(bodyStart, totalLen))
-			}
-			let pkt = match DecodePacketBody(headerByte, bodyBuf, 0, remLen, protocol) {
+			let pkt = match DecodePacketBody(headerByte, slice, bodyStart, totalLen, protocol) {
 				.Ok(p) => p
 				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
 			}
@@ -183,14 +179,27 @@ pub fun MqttProtocol(protocol: ProtocolVersion, maxPacketSize: I64) -> smart_soc
 			.Ok(.Some(pkt))
 		}
 		encode: (pkt, var out) => {
-			let wire = match EncodePacket(pkt, protocol) {
-				.Ok(bs) => bs
-				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			let before = out.Len()
+			match EncodePacketInto(pkt, protocol, out) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// Roll back any partial bytes written before returning protocol error.
+					if out.Len() > before {
+						// SAFETY: `before <= out.Len() <= out.Cap()`.
+						unsafe {
+							out.SetLen(before)
+						}
+					}
+					return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+				}
 			}
-			if wire.Len() > cap + 5 {
+			if out.Len() - before > cap + 5 {
+				// SAFETY: `before <= out.Len() <= out.Cap()`.
+				unsafe {
+					out.SetLen(before)
+				}
 				return .Err(smart_socket.SocketError.New(.LimitExceeded, "mqtt: encoded packet exceeds maxPacketSize"))
 			}
-			out.AppendSlice(wire.AsSlice())
 			.Ok(.())
 		}
 	}
@@ -232,8 +241,7 @@ pub fun EncodeMqttBatchShared(
 	var out = List[U8].WithCapacity(packets.Len() * 32)
 	var i: I64 = 0
 	for i < packets.Len() {
-		let wire = try EncodePacket(packets[i], protocol)
-		out.AppendSlice(wire.AsSlice())
+		try EncodePacketInto(packets[i], protocol, out)
 		i += 1
 	}
 	.Ok(smart_socket.SharedBytes.FromOwned(var out))

@@ -126,6 +126,49 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		b.Keep(got)
 	}
 	tr.Close()
-	listener.Close()
 	_ = serverTask.Join()
+	listener.Close()
+}
+
+@Bench
+fun BenchEncodePublishInto1KB(b: ^testing.Bench) {
+	let pubPkt = BenchPublishPacket1KB()
+	let out = List[U8].WithCapacity(1088)
+	_ = EncodePublishInto(pubPkt, .V311, out)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		out.Clear()
+		match EncodePublishInto(pubPkt, .V311, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchDecodePublishSpan1KB(b: ^testing.Bench) {
+	let pkt = Packet.Publish(BenchPublishPacket1KB())
+	let wire = MustBenchEncode(pkt)
+	let sl = wire.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodePublishSpan(sl, 0, .V311) {
+			.Ok(sp) => b.Keep(sp.payloadLen)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchDecodePacketSlice1KB(b: ^testing.Bench) {
+	let pkt = Packet.Publish(BenchPublishPacket1KB())
+	let wire = MustBenchEncode(pkt)
+	let sl = wire.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodePacketSlice(sl, .V311) {
+			.Ok(.Publish(p)) => b.Keep(p.payload.Len())
+			_ => b.Keep(0)
+		}
+	}
 }

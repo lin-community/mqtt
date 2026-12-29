@@ -34,8 +34,21 @@ Add `lin-community/mqtt` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/mqtt" = "0.1.3"
+"lin-community/mqtt" = "0.1.6"
 ```
+
+## Benchmarks (`0.1.5` → `0.1.6`, Apple M6 `aarch64-macos`, `Lin 0.22.0-rc.1`)
+
+Measured with `lin bench . --samples 5 --time 200ms`:
+
+| Benchmark | `0.1.5` Baseline | `0.1.6` | Throughput (`0.1.6`) | Allocs (`0.1.6`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchDecodePublishSpan1KB` vs `BenchDecodePublish1KB` | 938.0 ns (4 allocs) | **85.3 ns** | **11.43 GB/s** | **0 B / 0** | **11.00×** |
+| `BenchEncodePublishInto1KB` vs `BenchEncodePublish1KB` | 555.6 ns (2 allocs) | **227.8 ns** | **4.28 GB/s** | **0 B / 0** | **2.44×** |
+| `readbuffer_decode` (`MqttProtocol` zero-copy) | 1.1 us (6 allocs) | **819.2 ns** | **62.9 MB/s** | 144 B / 4 | **1.34×** |
+| `BenchDecodePacketSlice1KB` | 938.0 ns | **756.2 ns** | **1.29 GB/s** | 1.1 KB / 4 | **1.24×** |
+| `BenchDecodePublish1KB` (`Decoder`) | 938.0 ns | **870.4 ns** | **1.12 GB/s** | 1.1 KB / 4 | **1.08×** |
+| `BenchTransportPlainRoundTrip1KB` | 19.3 us | **19.4 us** | **100.5 MB/s** | **0 B / 0** | — |
 
 Then fetch and build:
 

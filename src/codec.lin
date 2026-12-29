@@ -43,26 +43,32 @@ fun WriteVarInt(out: List[U8], value: I64) -> Unit ! MqttError {
 	.Ok(.())
 }
 
-/// Decodes an MQTT Variable Byte Integer starting at `offset` in `data`.
+/// Decodes an MQTT Variable Byte Integer starting at `offset` directly from `data` slice.
 ///
 /// Returns `ErrorKind.Incomplete` if `data` ends before the terminating byte,
 /// or `ErrorKind.Protocol` if the encoding exceeds 4 bytes or is non-minimal.
-pub fun DecodeVarInt(data: List[U8], offset: I64) -> VarIntResult ! MqttError {
-	if offset < 0 || offset >= data.Len() {
+@Inline
+pub fun DecodeVarIntSlice(data: Slice[U8], offset: I64) -> VarIntResult ! MqttError {
+	let n = data.Len()
+	if offset < 0 || offset >= n {
 		return .Err(MqttError.Incomplete("truncated variable byte integer"))
 	}
-	var multiplier: I64 = 1
-	var value: I64 = 0
-	var count: I64 = 0
-	var pos = offset
+	let b0 = data[offset] as I64
+	if b0 < 128 {
+		return .Ok(VarIntResult{ value: b0; bytesRead: 1 })
+	}
+	var multiplier: I64 = 128
+	var value: I64 = b0 & 127
+	var count: I64 = 1
+	var pos = offset + 1
 	for true {
-		if pos >= data.Len() {
+		if pos >= n {
 			return .Err(MqttError.Incomplete("truncated variable byte integer"))
 		}
 		let b = data[pos] as I64
 		pos += 1
 		count += 1
-		if count > 1 && b == 0 {
+		if b == 0 {
 			return .Err(MqttError.Protocol("non-minimal variable byte integer encoding"))
 		}
 		value += (b & 127) * multiplier
@@ -77,12 +83,23 @@ pub fun DecodeVarInt(data: List[U8], offset: I64) -> VarIntResult ! MqttError {
 	.Err(MqttError.Protocol("malformed variable byte integer"))
 }
 
+/// Decodes an MQTT Variable Byte Integer starting at `offset` in `data`.
+///
+/// Returns `ErrorKind.Incomplete` if `data` ends before the terminating byte,
+/// or `ErrorKind.Protocol` if the encoding exceeds 4 bytes or is non-minimal.
+@Inline
+pub fun DecodeVarInt(data: List[U8], offset: I64) -> VarIntResult ! MqttError {
+	DecodeVarIntSlice(data.AsSlice(), offset)
+}
+
+@Inline
 fun WriteU16(out: List[U8], v: U16) {
 	let n = v as I64
 	out.Push(((n >> 8) & 255) as U8)
 	out.Push((n & 255) as U8)
 }
 
+@Inline
 fun WriteU32(out: List[U8], v: U32) {
 	let n = v as U64
 	out.Push(((n >> (24 as U64)) & (255 as U64)) as U8)
@@ -91,12 +108,13 @@ fun WriteU32(out: List[U8], v: U32) {
 	out.Push((n & (255 as U64)) as U8)
 }
 
-/// Validates an MQTT UTF-8 encoded string: well-formed UTF-8, no U+0000, no UTF-16 surrogates.
-fun IsValidMqttUtf8(s: String) -> Bool {
-	let n = s.Len()
-	var i = 0
+/// Validates an MQTT UTF-8 byte slice: well-formed UTF-8, no U+0000, no UTF-16 surrogates.
+@NoGC
+fun IsValidMqttUtf8Slice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	var i: I64 = 0
 	for i < n {
-		let b0 = s.ByteAt(i) as I64
+		let b0 = raw[i] as I64
 		if b0 == 0 {
 			return false
 		}
@@ -108,7 +126,7 @@ fun IsValidMqttUtf8(s: String) -> Bool {
 			if i + 1 >= n {
 				return false
 			}
-			let b1 = s.ByteAt(i + 1) as I64
+			let b1 = raw[i + 1] as I64
 			if (b1 & 0xC0) != 0x80 {
 				return false
 			}
@@ -119,8 +137,8 @@ fun IsValidMqttUtf8(s: String) -> Bool {
 			if i + 2 >= n {
 				return false
 			}
-			let b1 = s.ByteAt(i + 1) as I64
-			let b2 = s.ByteAt(i + 2) as I64
+			let b1 = raw[i + 1] as I64
+			let b2 = raw[i + 2] as I64
 			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
 				return false
 			}
@@ -137,9 +155,9 @@ fun IsValidMqttUtf8(s: String) -> Bool {
 			if i + 3 >= n {
 				return false
 			}
-			let b1 = s.ByteAt(i + 1) as I64
-			let b2 = s.ByteAt(i + 2) as I64
-			let b3 = s.ByteAt(i + 3) as I64
+			let b1 = raw[i + 1] as I64
+			let b2 = raw[i + 2] as I64
+			let b3 = raw[i + 3] as I64
 			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
 				return false
 			}
@@ -157,23 +175,75 @@ fun IsValidMqttUtf8(s: String) -> Bool {
 	true
 }
 
-/// Returns `true` if `topic` is a valid MQTT PUBLISH topic name (non-empty, valid UTF-8, no wildcards).
-fun IsValidTopicName(topic: String) -> Bool {
-	if topic.Len() == 0 {
+/// Validates an MQTT UTF-8 encoded string: well-formed UTF-8, no U+0000, no UTF-16 surrogates.
+fun IsValidMqttUtf8(s: String) -> Bool {
+	IsValidMqttUtf8Slice(s.Bytes())
+}
+
+/// Single-pass `@NoGC` validator for an MQTT PUBLISH topic name slice (non-empty, valid UTF-8,
+/// no U+0000, no surrogates, no `+` or `#` wildcards).
+@NoGC
+fun IsValidTopicNameSlice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	if n == 0 {
 		return false
 	}
-	if !IsValidMqttUtf8(topic) {
-		return false
-	}
-	var i = 0
-	for i < topic.Len() {
-		let b = topic.ByteAt(i)
-		if b == b'+' || b == b'#' {
-			return false
+	var i: I64 = 0
+	for i < n {
+		let b0 = raw[i] as I64
+		if b0 < 0x80 {
+			if b0 == 0 || b0 == b'+' as I64 || b0 == b'#' as I64 {
+				return false
+			}
+			i += 1
+			continue
 		}
-		i += 1
+		if b0 >= 0xC2 && b0 <= 0xDF {
+			if i + 1 >= n || ((raw[i + 1] as I64) & 0xC0) != 0x80 {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if b0 >= 0xE0 && b0 <= 0xEF {
+			if i + 2 >= n {
+				return false
+			}
+			let b1 = raw[i + 1] as I64
+			let b2 = raw[i + 2] as I64
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+				return false
+			}
+			if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+				return false
+			}
+			i += 3
+			continue
+		}
+		if b0 >= 0xF0 && b0 <= 0xF4 {
+			if i + 3 >= n {
+				return false
+			}
+			let b1 = raw[i + 1] as I64
+			let b2 = raw[i + 2] as I64
+			let b3 = raw[i + 3] as I64
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+				return false
+			}
+			if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) {
+				return false
+			}
+			i += 4
+			continue
+		}
+		return false
 	}
 	true
+}
+
+/// Returns `true` if `topic` is a valid MQTT PUBLISH topic name (non-empty, valid UTF-8, no wildcards).
+fun IsValidTopicName(topic: String) -> Bool {
+	IsValidTopicNameSlice(topic.Bytes())
 }
 
 /// Returns `true` if `filter` is a valid MQTT topic filter (`+` and `#` only as whole levels, `#` last).
@@ -434,15 +504,15 @@ fun WriteProperties(out: List[U8], props: List[Property], ctx: PropertyContext) 
 	.Ok(.())
 }
 
-/// Internal bounded cursor over a slice of `List[U8]`.
+/// Internal bounded zero-copy cursor over a `Slice[U8]`.
 struct Reader {
-	data: List[U8]
+	data: Slice[U8]
 	pos: I64
 	end: I64
 }
 
 def Reader {
-	fun New(data: List[U8], start: I64, end: I64) -> Reader {
+	fun New(data: Slice[U8], start: I64, end: I64) -> Reader {
 		Reader{ data: data; pos: start; end: end }
 	}
 
@@ -512,10 +582,11 @@ def Reader {
 		if self.pos + len > self.end {
 			return .Err(MqttError.Protocol("truncated UTF-8 string"))
 		}
-		let s = String.FromBytes(self.data[self.pos..self.pos + len])
-		if !IsValidMqttUtf8(s) {
+		let sl = self.data[self.pos..self.pos + len]
+		if !IsValidMqttUtf8Slice(sl) {
 			return .Err(MqttError.Protocol("invalid MQTT UTF-8 string"))
 		}
+		let s = String.FromBytes(sl)
 		self.pos += len
 		.Ok(s)
 	}
@@ -614,11 +685,11 @@ fun VarIntLen(value: I64) -> I64 {
 	4
 }
 
-/// Encodes only the fixed + variable header for an MQTT `PUBLISH` packet (without copying `payload`),
-/// suitable for pairing with `payload` in zero-copy vectored writes (`writev`).
+/// Appends only the fixed + variable header for an MQTT `PUBLISH` packet into reusable `out`
+/// (without copying `payload`), suitable for zero-copy vectored writes (`writev`).
 ///
 /// Supports MQTT 3.1.1 and MQTT 5.0 packets without properties.
-pub fun EncodePublishHeader(p: PublishPacket, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+pub fun EncodePublishHeaderInto(p: PublishPacket, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
 	if !IsValidTopicName(p.topic) {
 		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
 	}
@@ -647,18 +718,85 @@ pub fun EncodePublishHeader(p: PublishPacket, protocol: ProtocolVersion) -> List
 	}
 	let hdrLen = 1 + VarIntLen(remLen) + 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) +
 		(if protocol.IsV5() { 1 } else { 0 })
-	let hdr = List[U8].WithCapacity(hdrLen)
-	hdr.Push((0x30 | flags) as U8)
-	try WriteVarInt(hdr, remLen)
-	WriteU16(hdr, topicLen as U16)
-	hdr.AppendSlice(p.topic.Bytes())
+	if out.Cap() - out.Len() < hdrLen {
+		out.Reserve(hdrLen)
+	}
+	out.Push((0x30 | flags) as U8)
+	try WriteVarInt(out, remLen)
+	WriteU16(out, topicLen as U16)
+	out.AppendSlice(p.topic.Bytes())
 	if qosVal > 0 {
-		WriteU16(hdr, p.packetId)
+		WriteU16(out, p.packetId)
 	}
 	if protocol.IsV5() {
-		hdr.Push(0 as U8)
+		out.Push(0 as U8)
 	}
+	.Ok(.())
+}
+
+/// Encodes only the fixed + variable header for an MQTT `PUBLISH` packet (without copying `payload`),
+/// suitable for pairing with `payload` in zero-copy vectored writes (`writev`).
+///
+/// Supports MQTT 3.1.1 and MQTT 5.0 packets without properties.
+pub fun EncodePublishHeader(p: PublishPacket, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+	let qosVal = p.qos.ToU8() as I64
+	let hdrLen = 5 + 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) + (if protocol.IsV5() { 1 } else { 0 })
+	let hdr = List[U8].WithCapacity(hdrLen)
+	try EncodePublishHeaderInto(p, protocol, hdr)
 	.Ok(hdr)
+}
+
+/// Appends a complete MQTT `PUBLISH` packet directly into reusable buffer `out` with zero heap
+/// allocations when `out` has sufficient capacity (and `properties` is empty).
+pub fun EncodePublishInto(p: PublishPacket, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
+	if !protocol.IsV5() || p.properties.Len() == 0 {
+		let qosVal = p.qos.ToU8() as I64
+		let need = 5 + 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) +
+			(if protocol.IsV5() { 1 } else { 0 }) + p.payload.Len()
+		if out.Cap() - out.Len() < need {
+			out.Reserve(need)
+		}
+		try EncodePublishHeaderInto(p, protocol, out)
+		if p.payload.Len() > 0 {
+			out.AppendSlice(p.payload.AsSlice())
+		}
+		return .Ok(.())
+	}
+	EncodePacketInto(.Publish(p), protocol, out)
+}
+
+/// Appends an encoded MQTT `Packet` directly into reusable buffer `out`.
+///
+/// Performs zero heap allocations on the `PUBLISH` (no properties), `PINGREQ`, and `PINGRESP`
+/// fast paths when `out` has sufficient capacity.
+pub fun EncodePacketInto(pkt: Packet, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
+	match pkt {
+		.Publish(p) => {
+			if !protocol.IsV5() || p.properties.Len() == 0 {
+				return EncodePublishInto(p, protocol, out)
+			}
+		}
+		.PingReq => {
+			if out.Cap() - out.Len() < 2 {
+				out.Reserve(2)
+			}
+			out.Push(0xC0 as U8)
+			out.Push(0 as U8)
+			return .Ok(.())
+		}
+		.PingResp => {
+			if out.Cap() - out.Len() < 2 {
+				out.Reserve(2)
+			}
+			out.Push(0xD0 as U8)
+			out.Push(0 as U8)
+			return .Ok(.())
+		}
+		_ => {}
+	}
+	let wire = try EncodePacket(pkt, protocol)
+	out.AppendSlice(wire.AsSlice())
+	.Ok(.())
 }
 
 /// Encodes an MQTT `Packet` to wire bytes for the given `protocol` version.
@@ -669,44 +807,11 @@ pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttE
 	match pkt {
 		.Publish(p) => {
 			if !protocol.IsV5() || p.properties.Len() == 0 {
-				if !IsValidTopicName(p.topic) {
-					return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
-				}
 				let qosVal = p.qos.ToU8() as I64
-				if qosVal == 0 && p.dup {
-					return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
-				}
-				if qosVal > 0 && p.packetId == 0 as U16 {
-					return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
-				}
-				let topicLen = p.topic.Len()
-				if topicLen > 65535 {
-					return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
-				}
-				let remLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) +
+				let est = 5 + 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) +
 					(if protocol.IsV5() { 1 } else { 0 }) + p.payload.Len()
-				if remLen > MAX_VAR_INT {
-					return .Err(MqttError.Protocol("variable byte integer out of range: ${remLen}"))
-				}
-				var flags = qosVal << 1
-				if p.dup {
-					flags = flags | 0x08
-				}
-				if p.retain {
-					flags = flags | 0x01
-				}
-				let out = List[U8].WithCapacity(1 + VarIntLen(remLen) + remLen)
-				out.Push((0x30 | flags) as U8)
-				try WriteVarInt(out, remLen)
-				WriteU16(out, topicLen as U16)
-				out.AppendSlice(p.topic.Bytes())
-				if qosVal > 0 {
-					WriteU16(out, p.packetId)
-				}
-				if protocol.IsV5() {
-					out.Push(0 as U8)
-				}
-				AppendBytes(out, p.payload)
+				let out = List[U8].WithCapacity(est)
+				try EncodePublishInto(p, protocol, out)
 				return .Ok(out)
 			}
 		}
@@ -940,16 +1045,117 @@ pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttE
 	.Ok(out)
 }
 
-/// Decodes a single complete MQTT packet from `data` using `protocol`.
+/// Zero-allocation byte spans for a decoded MQTT `PUBLISH` frame within a caller-owned `Slice[U8]`.
+///
+/// Topic bytes live at `data[topicStart..topicStart + topicLen]` and payload bytes live at
+/// `data[payloadStart..payloadStart + payloadLen]`. `nextPos` is the byte offset immediately
+/// following the complete packet.
+pub struct PublishSpan {
+	pub dup: Bool
+	pub qos: QoS
+	pub retain: Bool
+	pub packetId: U16
+	pub topicStart: I64
+	pub topicLen: I64
+	pub payloadStart: I64
+	pub payloadLen: I64
+	pub nextPos: I64
+}
+
+/// Decodes a single MQTT `PUBLISH` packet starting at `offset` in `data` with zero heap
+/// allocations on MQTT 3.1.1 and MQTT 5.0 (empty-properties fast path), while enforcing all
+/// MQTT wire invariants (packet type `0x3`, QoS != 3, QoS 0 DUP == 0, non-zero packetId,
+/// valid UTF-8 & no-wildcard topic name, non-minimal varint rejection, and strict bounds).
+pub fun DecodePublishSpan(data: Slice[U8], offset: I64, protocol: ProtocolVersion) -> PublishSpan ! MqttError {
+	let n = data.Len()
+	if offset < 0 || n - offset < 2 {
+		return .Err(MqttError.Incomplete("truncated fixed header"))
+	}
+	let headerByte = data[offset]
+	let typeCode = ((headerByte as I64) >> 4) & 0x0F
+	if typeCode != 3 {
+		return .Err(MqttError.Protocol("expected PUBLISH packet type (3), got ${typeCode}"))
+	}
+	let flags = (headerByte as I64) & 0x0F
+	let dup = (flags & 0x08) != 0
+	let qosRaw = (flags >> 1) & 0x03
+	let retain = (flags & 0x01) != 0
+	let qos = match QoS.FromU8(qosRaw as U8) {
+		.Some(q) => q
+		.None => return .Err(MqttError.Protocol("unsupported or invalid PUBLISH QoS: ${qosRaw}"))
+	}
+	if qosRaw == 0 && dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	let vi = try DecodeVarIntSlice(data, offset + 1)
+	let bodyStart = offset + 1 + vi.bytesRead
+	if n - bodyStart < vi.value {
+		return .Err(MqttError.Incomplete("truncated packet payload"))
+	}
+	let bodyEnd = bodyStart + vi.value
+	var pos = bodyStart
+	if bodyEnd - pos < 2 {
+		return .Err(MqttError.Protocol("unexpected end of packet while reading topic length"))
+	}
+	let topicLen = ((data[pos] as I64) << 8) | (data[pos + 1] as I64)
+	pos += 2
+	if bodyEnd - pos < topicLen {
+		return .Err(MqttError.Protocol("truncated UTF-8 topic name"))
+	}
+	let topicStart = pos
+	if !IsValidTopicNameSlice(data[topicStart..topicStart + topicLen]) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	pos += topicLen
+
+	var packetId: U16 = 0 as U16
+	if qosRaw > 0 {
+		if bodyEnd - pos < 2 {
+			return .Err(MqttError.Protocol("unexpected end of packet while reading packetId"))
+		}
+		packetId = (((data[pos] as I64) << 8) | (data[pos + 1] as I64)) as U16
+		if packetId == 0 as U16 {
+			return .Err(MqttError.Protocol("PUBLISH packet identifier must be non-zero"))
+		}
+		pos += 2
+	}
+
+	if protocol.IsV5() {
+		if pos >= bodyEnd {
+			return .Err(MqttError.Protocol("truncated MQTT 5.0 PUBLISH properties length"))
+		}
+		if data[pos] == 0u8 {
+			pos += 1
+		} else {
+			var r = Reader.New(data, pos, bodyEnd)
+			_ = try r.ReadProperties(.Publish)
+			pos = r.pos
+		}
+	}
+
+	.Ok(PublishSpan{
+		dup: dup
+		qos: qos
+		retain: retain
+		packetId: packetId
+		topicStart: topicStart
+		topicLen: topicLen
+		payloadStart: pos
+		payloadLen: bodyEnd - pos
+		nextPos: bodyEnd
+	})
+}
+
+/// Decodes a single complete MQTT packet directly from read-only slice `data` using `protocol`.
 ///
 /// Returns `ErrorKind.Incomplete` if `data` does not contain a full packet,
 /// or `ErrorKind.Protocol` if the packet is malformed or has trailing bytes.
-pub fun DecodePacket(data: List[U8], protocol: ProtocolVersion) -> Packet ! MqttError {
+pub fun DecodePacketSlice(data: Slice[U8], protocol: ProtocolVersion) -> Packet ! MqttError {
 	if data.Len() < 2 {
 		return .Err(MqttError.Incomplete("truncated fixed header"))
 	}
 	let headerByte = data[0]
-	let vi = try DecodeVarInt(data, 1)
+	let vi = try DecodeVarIntSlice(data, 1)
 	let bodyStart = 1 + vi.bytesRead
 	let bodyEnd = bodyStart + vi.value
 	if bodyEnd > data.Len() {
@@ -961,9 +1167,17 @@ pub fun DecodePacket(data: List[U8], protocol: ProtocolVersion) -> Packet ! Mqtt
 	DecodePacketBody(headerByte, data, bodyStart, bodyEnd, protocol)
 }
 
+/// Decodes a single complete MQTT packet from `data` using `protocol`.
+///
+/// Returns `ErrorKind.Incomplete` if `data` does not contain a full packet,
+/// or `ErrorKind.Protocol` if the packet is malformed or has trailing bytes.
+pub fun DecodePacket(data: List[U8], protocol: ProtocolVersion) -> Packet ! MqttError {
+	DecodePacketSlice(data.AsSlice(), protocol)
+}
+
 fun DecodePacketBody(
 	headerByte: U8,
-	data: List[U8],
+	data: Slice[U8],
 	start: I64,
 	end: I64,
 	protocol: ProtocolVersion,
@@ -1346,6 +1560,14 @@ def Decoder {
 		self.buf.AppendAll(data)
 	}
 
+	/// Appends raw slice bytes to the internal decode buffer.
+	pub fun FeedSlice(var self, data: Slice[U8]) {
+		if data.Len() == 0 {
+			return
+		}
+		self.buf.AppendSlice(data)
+	}
+
 	/// Reads up to `max` bytes from `r` directly into the persistent decoder buffer
 	/// (append-style zero-copy read with head-offset compaction via `DecodeNext`).
 	///
@@ -1406,9 +1628,20 @@ def Decoder {
 		}
 		let remaining = len - self.pos
 		if self.pos >= 4096 && self.pos >= remaining {
-			let next: List[U8] = List[U8].WithCapacity(remaining)
-			next.AppendSlice(self.buf[self.pos..len])
-			self.buf = next
+			let pos = self.pos
+			fixed (self.buf) {
+				// SAFETY: `pos > 0` and `remaining == len - pos > 0`, so `i < pos + i < len <= cap`;
+				// forward copy shifts unread bytes down to index 0 in-place with zero heap allocation.
+				unsafe {
+					let p = self.buf.AsPtr()
+					var i: I64 = 0
+					for i < remaining {
+						p[i] = p[pos + i]
+						i += 1
+					}
+					self.buf.SetLen(remaining)
+				}
+			}
 			self.pos = 0
 		}
 	}
@@ -1422,8 +1655,9 @@ def Decoder {
 		if avail < 2 {
 			return .Ok(.None)
 		}
-		let headerByte = self.buf[self.pos]
-		let vi = match DecodeVarInt(self.buf, self.pos + 1) {
+		let sl = self.buf.AsSlice()
+		let headerByte = sl[self.pos]
+		let vi = match DecodeVarIntSlice(sl, self.pos + 1) {
 			.Ok(res) => res
 			.Err(e) => {
 				match e.kind {
@@ -1437,10 +1671,10 @@ def Decoder {
 		}
 		let bodyStart = self.pos + 1 + vi.bytesRead
 		let bodyEnd = bodyStart + vi.value
-		if bodyEnd > self.buf.Len() {
+		if bodyEnd > sl.Len() {
 			return .Ok(.None)
 		}
-		let pkt = try DecodePacketBody(headerByte, self.buf, bodyStart, bodyEnd, self.protocol)
+		let pkt = try DecodePacketBody(headerByte, sl, bodyStart, bodyEnd, self.protocol)
 		self.pos = bodyEnd
 		self.CompactIfNeeded()
 		.Ok(.Some(pkt))

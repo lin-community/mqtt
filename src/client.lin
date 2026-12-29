@@ -68,6 +68,7 @@ pub struct Client {
 	connAck: ?ConnAckPacket
 	pending: List[Packet]
 	pendingHead: I64
+	writeBuf: List[U8] = []
 }
 
 fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! MqttError {
@@ -340,8 +341,15 @@ def Client {
 	/// Encodes and sends `pkt` over the connection.
 
 	pub fun SendPacket(var self, pkt: Packet) -> Unit ! MqttError {
-		let wire = try EncodePacket(pkt, self.protocol)
-		self.SendAll(wire)
+		if self.closed {
+			return .Err(MqttError.Closed("connection is closed"))
+		}
+		self.writeBuf.Clear()
+		try EncodePacketInto(pkt, self.protocol, self.writeBuf)
+		match self.transport.WriteAll(self.writeBuf.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MqttError.Io(e.ToString()))
+		}
 	}
 
 	fun ReadRawPacket(var self) -> Packet ! MqttError {
@@ -414,8 +422,9 @@ def Client {
 			if self.closed {
 				return .Err(MqttError.Closed("connection is closed"))
 			}
-			let hdr = try EncodePublishHeader(pubPkt, self.protocol)
-			match self.transport.WritePair(hdr.AsSlice(), payload.AsSlice()) {
+			self.writeBuf.Clear()
+			try EncodePublishHeaderInto(pubPkt, self.protocol, self.writeBuf)
+			match self.transport.WritePair(self.writeBuf.AsSlice(), payload.AsSlice()) {
 				.Ok(_) => {}
 				.Err(e) => return .Err(MqttError.Io(e.ToString()))
 			}
