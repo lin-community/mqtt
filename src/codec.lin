@@ -614,6 +614,53 @@ fun VarIntLen(value: I64) -> I64 {
 	4
 }
 
+/// Encodes only the fixed + variable header for an MQTT `PUBLISH` packet (without copying `payload`),
+/// suitable for pairing with `payload` in zero-copy vectored writes (`writev`).
+///
+/// Supports MQTT 3.1.1 and MQTT 5.0 packets without properties.
+pub fun EncodePublishHeader(p: PublishPacket, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+	if !IsValidTopicName(p.topic) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	let qosVal = p.qos.ToU8() as I64
+	if qosVal == 0 && p.dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	if qosVal > 0 && p.packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+	}
+	let topicLen = p.topic.Len()
+	if topicLen > 65535 {
+		return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
+	}
+	let remLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) + (if protocol.IsV5() { 1 } else { 0 }) +
+		p.payload.Len()
+	if remLen > MAX_VAR_INT {
+		return .Err(MqttError.Protocol("variable byte integer out of range: ${remLen}"))
+	}
+	var flags = qosVal << 1
+	if p.dup {
+		flags = flags | 0x08
+	}
+	if p.retain {
+		flags = flags | 0x01
+	}
+	let hdrLen = 1 + VarIntLen(remLen) + 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) +
+		(if protocol.IsV5() { 1 } else { 0 })
+	let hdr = List[U8].WithCapacity(hdrLen)
+	hdr.Push((0x30 | flags) as U8)
+	try WriteVarInt(hdr, remLen)
+	WriteU16(hdr, topicLen as U16)
+	hdr.AppendSlice(p.topic.Bytes())
+	if qosVal > 0 {
+		WriteU16(hdr, p.packetId)
+	}
+	if protocol.IsV5() {
+		hdr.Push(0 as U8)
+	}
+	.Ok(hdr)
+}
+
 /// Encodes an MQTT `Packet` to wire bytes for the given `protocol` version.
 ///
 /// For `Packet.Connect`, `pkt.protocol` determines the wire encoding.

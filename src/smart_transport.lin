@@ -245,6 +245,33 @@ pub fun EncodeMqttPingReqShared() -> smart_socket.SharedBytes {
 	smart_socket.SharedBytes.FromOwned(var ping)
 }
 
+/// Sends an MQTT `PUBLISH` packet via zero-copy `WriteVectoredPair`
+/// (`(fixed+variable header, owned payload)`) without concatenating the two buffers.
+pub fun WriteMqttPublishVectored(
+	session: smart_socket.Session,
+	topic: String,
+	var payload: List[U8],
+	qos: QoS,
+	retain: Bool,
+	packetId: U16,
+	protocol: ProtocolVersion,
+) -> Unit ! MqttError {
+	let pubPkt = PublishPacket{
+		dup: false
+		qos: qos
+		retain: retain
+		topic: topic
+		packetId: packetId
+		payload: payload
+		properties: []
+	}
+	var hdr = try EncodePublishHeader(pubPkt, protocol)
+	match session.WriteVectoredPair(var hdr, var payload) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
 /// Enqueues a pre-encoded `SharedBytes` MQTT packet or batch onto `session` with zero copies.
 pub fun WriteMqttShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! MqttError {
 	match session.WriteShared(shared) {
@@ -477,6 +504,22 @@ def SmartMqttClient {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapSocketError(e))
 		}
+	}
+
+	/// Sends an MQTT `PUBLISH` packet via zero-copy `WriteVectoredPair` (no payload concatenation).
+	pub fun SendPublishVectored(
+		self,
+		topic: String,
+		var payload: List[U8],
+		qos: QoS,
+		retain: Bool,
+		packetId: U16,
+	) -> Unit ! MqttError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MqttError.Closed("mqtt smart-client not connected"))
+		}
+		WriteMqttPublishVectored(sess, topic, var payload, qos, retain, packetId, self.protocol)
 	}
 
 	/// Enqueues a pre-encoded `SharedBytes` MQTT packet or batch with zero copies.

@@ -401,7 +401,7 @@ def Client {
 			.AtMostOnce => 0 as U16
 			.AtLeastOnce => self.NextPacketId()
 		}
-		let pkt = Packet.Publish(PublishPacket{
+		let pubPkt = PublishPacket{
 			dup: false
 			qos: qos
 			retain: retain
@@ -409,8 +409,20 @@ def Client {
 			packetId: pktId
 			payload: payload
 			properties: properties
-		})
-		try self.SendPacket(pkt)
+		}
+		if (!self.protocol.IsV5() || properties.Len() == 0) && payload.Len() >= 256 {
+			if self.closed {
+				return .Err(MqttError.Closed("connection is closed"))
+			}
+			let hdr = try EncodePublishHeader(pubPkt, self.protocol)
+			match self.transport.WritePair(hdr.AsSlice(), payload.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MqttError.Io(e.ToString()))
+			}
+		} else {
+			let pkt = Packet.Publish(pubPkt)
+			try self.SendPacket(pkt)
+		}
 
 		match qos {
 			.AtMostOnce => .Ok(.())
