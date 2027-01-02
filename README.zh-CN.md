@@ -34,21 +34,23 @@
 
 ```toml
 [dependencies]
-"lin-community/mqtt" = "0.1.6"
+"lin-community/mqtt" = "0.1.8"
 ```
 
-## 基准测试（`0.1.5` → `0.1.6`，Apple M6 `aarch64-macos`，`Lin 0.22.0-rc.1`）
+## 基准测试（`0.1.7` → `0.1.8`，`aarch64-macos`，`Lin 0.22.0`）
 
-测试命令：`lin bench . --samples 5 --time 200ms`：
+测试命令：`lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`：
 
-| 基准项 | `0.1.5` 基线 | `0.1.6` | 吞吐（`0.1.6`） | 分配（`0.1.6`） | 加速比 |
+| 基准项 | `0.1.7` 基线 | `0.1.8` | 吞吐（`0.1.8`） | 分配（`0.1.8`） | 变化 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchDecodePublishSpan1KB` 对比 `BenchDecodePublish1KB` | 938.0 ns（4 allocs） | **85.3 ns** | **11.43 GB/s** | **0 B / 0** | **11.00×** |
-| `BenchEncodePublishInto1KB` 对比 `BenchEncodePublish1KB` | 555.6 ns（2 allocs） | **227.8 ns** | **4.28 GB/s** | **0 B / 0** | **2.44×** |
-| `readbuffer_decode`（`MqttProtocol` 零拷贝） | 1.1 us（6 allocs） | **819.2 ns** | **62.9 MB/s** | 144 B / 4 | **1.34×** |
-| `BenchDecodePacketSlice1KB` | 938.0 ns | **756.2 ns** | **1.29 GB/s** | 1.1 KB / 4 | **1.24×** |
-| `BenchDecodePublish1KB`（`Decoder`） | 938.0 ns | **870.4 ns** | **1.12 GB/s** | 1.1 KB / 4 | **1.08×** |
-| `BenchTransportPlainRoundTrip1KB` | 19.3 us | **19.4 us** | **100.5 MB/s** | **0 B / 0** | — |
+| `BenchDecodePublishSpan1KB` | 85.5 ns | **82.6 ns** | **11.81 GB/s** | **0 B / 0** | **-3.4%** |
+| `BenchEncodePublishInto1KB` | 235.5 ns | **226.9 ns** | **4.30 GB/s** | **0 B / 0** | **-3.7%** |
+| `shared_bytes_publish`（`EncodeMqttPublishShared`） | 687.8 ns（4 allocs） | **435.9 ns** | **70.0 MB/s** | **127 B / 3** | **-36.6%** |
+| `BenchEncodePublish1KB` | 647.8 ns | **528.3 ns** | **1.85 GB/s** | 1.3 KB / 2 | **-18.5%** |
+| `BenchDecodePacketSlice1KB` | 765.3 ns | **645.3 ns** | **1.51 GB/s** | 1.1 KB / 4 | **-15.7%** |
+| `readbuffer_decode`（`MqttProtocol` 零拷贝） | 841.5 ns | **744.3 ns** | **69.2 MB/s** | 145 B / 4 | **-11.5%** |
+| `BenchDecodePublish1KB`（`Decoder`） | 948.8 ns | **765.3 ns** | **1.27 GB/s** | 1.1 KB / 4 | **-19.3%** |
+| `BenchTransportPlainRoundTrip1KB` | 19.9 us | **22.0 us** | **88.7 MB/s** | **0 B / 0** | 回环 I/O |
 
 拉取并构建：
 
@@ -150,10 +152,12 @@ pub fun RoundTrip() -> Unit ! mqtt.MqttError {
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 许可证

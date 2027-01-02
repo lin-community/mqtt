@@ -1,0 +1,258 @@
+//! MQTT 5.0 property context validation, serialization, and decoding.
+
+enum PropertyContext {
+	Connect
+	Will
+	ConnAck
+	Publish
+	Subscribe
+	Unsubscribe
+	Ack
+	Disconnect
+}
+
+fun PropertyAllowed(id: U8, ctx: PropertyContext) -> Bool {
+	match ctx {
+		.Connect => id == 0x11 as U8 || id == 0x21 as U8 || id == 0x27 as U8 || id == 0x22 as U8 ||
+			id == 0x19 as U8 || id == 0x17 as U8 || id == 0x26 as U8 || id == 0x15 as U8 ||
+			id == 0x16 as U8
+		.Will => id == 0x18 as U8 || id == 0x01 as U8 || id == 0x02 as U8 || id == 0x03 as U8 ||
+			id == 0x08 as U8 || id == 0x09 as U8 || id == 0x26 as U8
+		.ConnAck => id == 0x11 as U8 || id == 0x21 as U8 || id == 0x24 as U8 || id == 0x25 as U8 ||
+			id == 0x27 as U8 || id == 0x12 as U8 || id == 0x22 as U8 || id == 0x1F as U8 ||
+			id == 0x26 as U8 || id == 0x28 as U8 || id == 0x29 as U8 || id == 0x2A as U8 ||
+			id == 0x13 as U8 || id == 0x1A as U8 || id == 0x1C as U8 || id == 0x15 as U8 ||
+			id == 0x16 as U8
+		.Publish => id == 0x01 as U8 || id == 0x02 as U8 || id == 0x23 as U8 || id == 0x08 as U8 ||
+			id == 0x09 as U8 || id == 0x26 as U8 || id == 0x0B as U8 || id == 0x03 as U8
+		.Subscribe => id == 0x0B as U8 || id == 0x26 as U8
+		.Unsubscribe => id == 0x26 as U8
+		.Ack => id == 0x1F as U8 || id == 0x26 as U8
+		.Disconnect => id == 0x1F as U8 || id == 0x26 as U8 || id == 0x11 as U8 || id == 0x1C as U8
+	}
+}
+
+fun ValidateSingleProperty(p: Property) -> Unit ! MqttError {
+	match p {
+		.Byte(pid, v) => {
+			if !(pid == 0x01 as U8 || pid == 0x17 as U8 || pid == 0x19 as U8 ||
+					pid == 0x24 as U8 || pid == 0x25 as U8 || pid == 0x28 as U8 ||
+					pid == 0x29 as U8 || pid == 0x2A as U8) {
+				return .Err(MqttError.Protocol("invalid one-byte property id ${pid as I64}"))
+			}
+			if v > 1 as U8 {
+				return .Err(MqttError.Protocol("boolean property value must be 0 or 1"))
+			}
+		}
+		.TwoByteInt(pid, v) => {
+			if !(pid == 0x13 as U8 || pid == 0x21 as U8 || pid == 0x22 as U8 || pid == 0x23 as U8) {
+				return .Err(MqttError.Protocol("invalid two-byte property id ${pid as I64}"))
+			}
+			if (pid == 0x21 as U8 || pid == 0x23 as U8) && v == 0 as U16 {
+				return .Err(MqttError.Protocol("property value must be non-zero"))
+			}
+		}
+		.FourByteInt(pid, v) => {
+			if !(pid == 0x02 as U8 || pid == 0x11 as U8 || pid == 0x18 as U8 || pid == 0x27 as U8) {
+				return .Err(MqttError.Protocol("invalid four-byte property id ${pid as I64}"))
+			}
+			if pid == 0x27 as U8 && v == 0 as U32 {
+				return .Err(MqttError.Protocol("Maximum Packet Size must be non-zero"))
+			}
+		}
+		.VarInt(pid, v) => {
+			if pid != 0x0B as U8 {
+				return .Err(MqttError.Protocol("invalid variable-byte property id ${pid as I64}"))
+			}
+			if v <= 0 || v > MAX_VAR_INT {
+				return .Err(MqttError.Protocol("Subscription Identifier out of range"))
+			}
+		}
+		.Utf8String(pid, s) => {
+			if !(pid == 0x03 as U8 || pid == 0x08 as U8 || pid == 0x12 as U8 ||
+					pid == 0x15 as U8 || pid == 0x1A as U8 || pid == 0x1C as U8 || pid == 0x1F as U8) {
+				return .Err(MqttError.Protocol("invalid UTF-8 property id ${pid as I64}"))
+			}
+			if !IsValidMqttUtf8(s) {
+				return .Err(MqttError.Protocol("property UTF-8 string is invalid"))
+			}
+			if pid == 0x08 as U8 && !IsValidTopicName(s) {
+				return .Err(MqttError.Protocol("Response Topic is not a valid MQTT topic name"))
+			}
+		}
+		.BinaryData(pid, data) => {
+			if !(pid == 0x09 as U8 || pid == 0x16 as U8) {
+				return .Err(MqttError.Protocol("invalid binary property id ${pid as I64}"))
+			}
+			if data.Len() > 65535 {
+				return .Err(MqttError.Protocol("binary property data exceeds 65535 bytes"))
+			}
+		}
+		.StringPair(pid, k, v) => {
+			if pid != 0x26 as U8 {
+				return .Err(MqttError.Protocol("invalid string pair property id ${pid as I64}"))
+			}
+			if !IsValidMqttUtf8(k) || !IsValidMqttUtf8(v) {
+				return .Err(MqttError.Protocol("user property UTF-8 string is invalid"))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun IsPropertyRepeatable(id: U8, ctx: PropertyContext) -> Bool {
+	if id == 0x26 as U8 {
+		return true
+	}
+	if id == 0x0B as U8 {
+		return match ctx {
+			.Publish => true
+			_ => false
+		}
+	}
+	false
+}
+
+fun ContainsPropertyId(seen: List[U8], id: U8) -> Bool {
+	var j = 0
+	for j < seen.Len() {
+		if seen[j] == id {
+			return true
+		}
+		j += 1
+	}
+	false
+}
+
+fun ValidateProperties(props: List[Property], ctx: PropertyContext) -> Unit ! MqttError {
+	let seen: List[U8] = List[U8].WithCapacity(props.Len())
+	var hasAuthMethod = false
+	var hasAuthData = false
+	var i = 0
+	for i < props.Len() {
+		let p = props[i]
+		let id = p.Id()
+		if !PropertyAllowed(id, ctx) {
+			return .Err(MqttError.Protocol("property id ${id as I64} is not allowed in this packet"))
+		}
+		try ValidateSingleProperty(p)
+		if !IsPropertyRepeatable(id, ctx) && ContainsPropertyId(seen, id) {
+			return .Err(MqttError.Protocol("duplicate property id ${id as I64}"))
+		}
+		if id == 0x15 as U8 {
+			hasAuthMethod = true
+		}
+		if id == 0x16 as U8 {
+			hasAuthData = true
+		}
+		seen.Push(id)
+		i += 1
+	}
+	let checkAuth = match ctx {
+		.Connect => true
+		.ConnAck => true
+		_ => false
+	}
+	if checkAuth && hasAuthData && !hasAuthMethod {
+		return .Err(MqttError.Protocol("Authentication Data requires Authentication Method"))
+	}
+	.Ok(.())
+}
+
+fun WriteProperties(out: List[U8], props: List[Property], ctx: PropertyContext) -> Unit ! MqttError {
+	if props.Len() == 0 {
+		out.Push(0 as U8)
+		return .Ok(.())
+	}
+	try ValidateProperties(props, ctx)
+	let body: List[U8] = List[U8].WithCapacity(4 + props.Len() * 8)
+	var i = 0
+	for i < props.Len() {
+		match props[i] {
+			.Byte(id, v) => {
+				body.Push(id)
+				body.Push(v)
+			}
+			.TwoByteInt(id, v) => {
+				body.Push(id)
+				WriteU16(body, v)
+			}
+			.FourByteInt(id, v) => {
+				body.Push(id)
+				WriteU32(body, v)
+			}
+			.VarInt(id, v) => {
+				body.Push(id)
+				try WriteVarInt(body, v)
+			}
+			.Utf8String(id, s) => {
+				body.Push(id)
+				try WriteUtf8String(body, s)
+			}
+			.BinaryData(id, data) => {
+				body.Push(id)
+				try WriteBinaryData(body, data)
+			}
+			.StringPair(id, k, v) => {
+				body.Push(id)
+				try WriteUtf8String(body, k)
+				try WriteUtf8String(body, v)
+			}
+		}
+		i += 1
+	}
+	try WriteVarInt(out, body.Len())
+	AppendBytes(out, body)
+	.Ok(.())
+}
+
+fun ReadNextProperty(var r: Reader) -> Property ! MqttError {
+	let id = try r.ReadU8()
+	let code = id as I64
+	if code == 0x01 || code == 0x17 || code == 0x19 || code == 0x24 || code == 0x25 ||
+			code == 0x28 || code == 0x29 || code == 0x2A {
+		return .Ok(.Byte(id, try r.ReadU8()))
+	}
+	if code == 0x13 || code == 0x21 || code == 0x22 || code == 0x23 {
+		return .Ok(.TwoByteInt(id, try r.ReadU16()))
+	}
+	if code == 0x02 || code == 0x11 || code == 0x18 || code == 0x27 {
+		return .Ok(.FourByteInt(id, try r.ReadU32()))
+	}
+	if code == 0x0B {
+		return .Ok(.VarInt(id, try r.ReadVarInt()))
+	}
+	if code == 0x03 || code == 0x08 || code == 0x12 || code == 0x15 || code == 0x1A || code == 0x1C || code == 0x1F {
+		return .Ok(.Utf8String(id, try r.ReadUtf8String()))
+	}
+	if code == 0x09 || code == 0x16 {
+		return .Ok(.BinaryData(id, try r.ReadBinaryData()))
+	}
+	if code == 0x26 {
+		let k = try r.ReadUtf8String()
+		let v = try r.ReadUtf8String()
+		return .Ok(.StringPair(id, k, v))
+	}
+	.Err(MqttError.Protocol("unknown MQTT 5.0 property id: ${code}"))
+}
+
+fun ReadPropertiesFrom(var r: Reader, ctx: PropertyContext) -> List[Property] ! MqttError {
+	let propLen = try r.ReadVarInt()
+	if r.pos + propLen > r.end {
+		return .Err(MqttError.Protocol("properties length exceeds remaining packet bounds"))
+	}
+	if propLen == 0 {
+		return .Ok([])
+	}
+	let propEnd = r.pos + propLen
+	let props: List[Property] = List[Property].WithCapacity(4)
+	for r.pos < propEnd {
+		let prop = try ReadNextProperty(var r)
+		if r.pos > propEnd {
+			return .Err(MqttError.Protocol("property value overflowed properties section"))
+		}
+		props.Push(prop)
+	}
+	try ValidateProperties(props, ctx)
+	.Ok(props)
+}

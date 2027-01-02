@@ -1,0 +1,144 @@
+//! Connection options and TCP / TLS 1.3 dialing helpers for the MQTT client.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+import tls
+
+/// Connection options for `Client.ConnectWithOptions`.
+pub struct Options {
+	pub host: String
+	pub port: I64
+	pub clientId: String
+	pub protocol: ProtocolVersion
+	pub cleanSession: Bool
+	pub keepAlive: U16
+	pub username: ?String
+	pub password: ?List[U8]
+	pub will: ?WillMessage
+	pub properties: List[Property]
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	/// Enables TLS 1.3 via `tls.TlsClient.Handshake` when `true`. Defaults to `false` for compatibility.
+	pub tlsEnabled: Bool = false
+	/// Optional PEM-encoded custom root CA bundle; empty uses system/default trust roots.
+	pub rootCaPem: String = ""
+	/// Optional SNI and certificate-verification hostname override; empty uses `host`.
+	pub serverName: String = ""
+}
+
+def Options {
+	/// Returns default MQTT 3.1.1 connection options (`127.0.0.1:1883`, clean session, 60s keep-alive, plaintext).
+	pub fun Default() -> Options {
+		Options{
+			host: "127.0.0.1"
+			port: 1883
+			clientId: ""
+			protocol: .V311
+			cleanSession: true
+			keepAlive: 60 as U16
+			username: .None
+			password: .None
+			will: .None
+			properties: []
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+		}
+	}
+
+	/// Sets UTF-8 username and password credentials on this options struct.
+	pub fun SetAuth(var self, username: String, password: String) {
+		self.username = .Some(username)
+		self.password = .Some(StringToBytes(password))
+	}
+}
+
+fun ConnectPlainTcp(opts: Options) -> net.TcpStream ! MqttError {
+	let addrs = match net.Resolve(opts.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(MqttError.Io("resolve host failed: " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(MqttError.Io("resolve host failed: no addresses returned"))
+	}
+	let connectTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	let connectOpts = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(connectTimeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, opts.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				var tcp = s
+				if opts.readTimeoutMs > 0 {
+					tcp.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+				}
+				if opts.writeTimeoutMs > 0 {
+					tcp.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+				}
+				return .Ok(tcp)
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(MqttError.Io("connect failed: " + lastErr))
+}
+
+fun DialTransport(opts: Options) -> Transport ! MqttError {
+	var tcp = try ConnectPlainTcp(opts)
+	if !opts.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
+	// TLS is explicitly requested: any handshake/verification failure must reject
+	// the connection instead of silently downgrading to plaintext.
+	var tlsConfig = tls.TlsClientConfig.Default()
+	tlsConfig.readTimeoutMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else {
+		30000
+	}
+	tlsConfig.writeTimeoutMs = if opts.writeTimeoutMs > 0 {
+		opts.writeTimeoutMs
+	} else {
+		30000
+	}
+	if opts.rootCaPem.Len() > 0 {
+		match tlsConfig.AddRootCaPem(opts.rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => {
+				tcp.Close()
+				return .Err(MqttError.InvalidArgument("invalid root CA PEM: " + e))
+			}
+		}
+	}
+	let verifyName = if opts.serverName.Len() > 0 {
+		opts.serverName
+	} else {
+		opts.host
+	}
+	if verifyName.Len() == 0 {
+		tcp.Close()
+		return .Err(MqttError.InvalidArgument("tls server name must not be empty"))
+	}
+	tlsConfig.serverName = verifyName
+	match tls.TlsClient.Handshake(tcp, verifyName, tlsConfig) {
+		.Ok(stream) => .Ok(Transport.Tls(stream))
+		.Err(e) => {
+			tcp.Close()
+			.Err(MqttError.Io("tls handshake failed: " + e))
+		}
+	}
+}

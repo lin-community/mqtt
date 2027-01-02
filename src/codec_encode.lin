@@ -1,0 +1,443 @@
+//! MQTT 3.1.1 and MQTT 5.0 packet encoder and zero-allocation `PUBLISH` fast paths.
+
+fun EstimatePacketBodyCapacity(pkt: Packet) -> I64 {
+	match pkt {
+		.Publish(p) => 10 + p.topic.Len() + p.payload.Len()
+		.Connect(c) => 16 + c.clientId.Len()
+		.Subscribe(s) => 8 + s.topics.Len() * 16
+		.Unsubscribe(u) => 8 + u.topics.Len() * 16
+		.SubAck(sa) => 8 + sa.returnCodes.Len()
+		.UnsubAck(ua) => 8 + ua.reasonCodes.Len()
+		_ => 32
+	}
+}
+
+@Inline
+fun PushVarIntUnchecked(out: List[U8], value: I64) {
+	if value < 128 {
+		out.Push(value as U8)
+		return
+	}
+	if value < 16384 {
+		out.Push(((value & 127) | 128) as U8)
+		out.Push((value >> 7) as U8)
+		return
+	}
+	if value < 2097152 {
+		out.Push(((value & 127) | 128) as U8)
+		out.Push((((value >> 7) & 127) | 128) as U8)
+		out.Push((value >> 14) as U8)
+		return
+	}
+	out.Push(((value & 127) | 128) as U8)
+	out.Push((((value >> 7) & 127) | 128) as U8)
+	out.Push((((value >> 14) & 127) | 128) as U8)
+	out.Push((value >> 21) as U8)
+}
+
+@Inline
+fun EncodePublishFieldsInto(
+	dup: Bool,
+	qos: QoS,
+	retain: Bool,
+	topic: String,
+	packetId: U16,
+	payload: Slice[U8],
+	protocol: ProtocolVersion,
+	out: List[U8],
+) -> Unit ! MqttError {
+	let topicBytes = topic.Bytes()
+	if !IsValidTopicNameSlice(topicBytes) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	let qosVal = qos.ToU8() as I64
+	if qosVal == 0 && dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	if qosVal > 0 && packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+	}
+	let topicLen = topicBytes.Len()
+	if topicLen > 65535 {
+		return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
+	}
+	let isV5 = protocol.IsV5()
+	let remLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) + (if isV5 { 1 } else { 0 }) + payload.Len()
+	if remLen > MAX_VAR_INT {
+		return .Err(MqttError.Protocol("variable byte integer out of range: ${remLen}"))
+	}
+	var flags = qosVal << 1
+	if dup {
+		flags = flags | 0x08
+	}
+	if retain {
+		flags = flags | 0x01
+	}
+	let need = 1 + VarIntLen(remLen) + remLen
+	if out.Cap() - out.Len() < need {
+		out.Reserve(need)
+	}
+	out.Push((0x30 | flags) as U8)
+	PushVarIntUnchecked(out, remLen)
+	WriteU16(out, topicLen as U16)
+	out.AppendSlice(topicBytes)
+	if qosVal > 0 {
+		WriteU16(out, packetId)
+	}
+	if isV5 {
+		out.Push(0u8)
+	}
+	if payload.Len() > 0 {
+		out.AppendSlice(payload)
+	}
+	.Ok(.())
+}
+
+/// Appends only the fixed + variable header for an MQTT `PUBLISH` packet into reusable `out`
+/// (without copying `payload`), suitable for zero-copy vectored writes (`writev`).
+///
+/// Supports MQTT 3.1.1 and MQTT 5.0 packets without properties.
+@Inline
+pub fun EncodePublishHeaderInto(p: PublishPacket, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
+	let topicBytes = p.topic.Bytes()
+	if !IsValidTopicNameSlice(topicBytes) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	let qosVal = p.qos.ToU8() as I64
+	if qosVal == 0 && p.dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	if qosVal > 0 && p.packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+	}
+	let topicLen = topicBytes.Len()
+	if topicLen > 65535 {
+		return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
+	}
+	let isV5 = protocol.IsV5()
+	let varHdrLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) + (if isV5 { 1 } else { 0 })
+	let remLen = varHdrLen + p.payload.Len()
+	if remLen > MAX_VAR_INT {
+		return .Err(MqttError.Protocol("variable byte integer out of range: ${remLen}"))
+	}
+	var flags = qosVal << 1
+	if p.dup {
+		flags = flags | 0x08
+	}
+	if p.retain {
+		flags = flags | 0x01
+	}
+	let hdrLen = 1 + VarIntLen(remLen) + varHdrLen
+	if out.Cap() - out.Len() < hdrLen {
+		out.Reserve(hdrLen)
+	}
+	out.Push((0x30 | flags) as U8)
+	PushVarIntUnchecked(out, remLen)
+	WriteU16(out, topicLen as U16)
+	out.AppendSlice(topicBytes)
+	if qosVal > 0 {
+		WriteU16(out, p.packetId)
+	}
+	if isV5 {
+		out.Push(0u8)
+	}
+	.Ok(.())
+}
+
+/// Encodes only the fixed + variable header for an MQTT `PUBLISH` packet (without copying `payload`),
+/// suitable for pairing with `payload` in zero-copy vectored writes (`writev`).
+///
+/// Supports MQTT 3.1.1 and MQTT 5.0 packets without properties.
+pub fun EncodePublishHeader(p: PublishPacket, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+	let qosVal = p.qos.ToU8() as I64
+	let hdrLen = 5 + 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) + (if protocol.IsV5() { 1 } else { 0 })
+	let hdr = List[U8].WithCapacity(hdrLen)
+	try EncodePublishHeaderInto(p, protocol, hdr)
+	.Ok(hdr)
+}
+
+/// Appends a complete MQTT `PUBLISH` packet directly into reusable buffer `out` with zero heap
+/// allocations when `out` has sufficient capacity (and `properties` is empty).
+pub fun EncodePublishInto(p: PublishPacket, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
+	if !protocol.IsV5() || p.properties.Len() == 0 {
+		let qosVal = p.qos.ToU8() as I64
+		let remLen = 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) +
+			(if protocol.IsV5() { 1 } else { 0 }) + p.payload.Len()
+		let need = 1 + VarIntLen(remLen) + remLen
+		if out.Cap() - out.Len() < need {
+			out.Reserve(need)
+		}
+		try EncodePublishHeaderInto(p, protocol, out)
+		if p.payload.Len() > 0 {
+			out.AppendSlice(p.payload.AsSlice())
+		}
+		return .Ok(.())
+	}
+	EncodePacketInto(.Publish(p), protocol, out)
+}
+
+/// Appends an encoded MQTT `Packet` directly into reusable buffer `out`.
+///
+/// Performs zero heap allocations on the `PUBLISH` (no properties), `PINGREQ`, and `PINGRESP`
+/// fast paths when `out` has sufficient capacity.
+pub fun EncodePacketInto(pkt: Packet, protocol: ProtocolVersion, out: List[U8]) -> Unit ! MqttError {
+	match pkt {
+		.Publish(p) => {
+			if !protocol.IsV5() || p.properties.Len() == 0 {
+				return EncodePublishInto(p, protocol, out)
+			}
+		}
+		.PingReq => {
+			if out.Cap() - out.Len() < 2 {
+				out.Reserve(2)
+			}
+			out.Push(0xC0 as U8)
+			out.Push(0 as U8)
+			return .Ok(.())
+		}
+		.PingResp => {
+			if out.Cap() - out.Len() < 2 {
+				out.Reserve(2)
+			}
+			out.Push(0xD0 as U8)
+			out.Push(0 as U8)
+			return .Ok(.())
+		}
+		_ => {}
+	}
+	let wire = try EncodePacket(pkt, protocol)
+	out.AppendSlice(wire.AsSlice())
+	.Ok(.())
+}
+
+fun EncodeConnectBody(c: ConnectPacket, body: List[U8]) -> U8 ! MqttError {
+	try WriteUtf8String(body, "MQTT")
+	body.Push(c.protocol.Level())
+	var flags: I64 = if c.cleanSession { 0x02 } else { 0 }
+	if let .Some(w) = c.will {
+		flags = flags | 0x04 | ((w.qos.ToU8() as I64) << 3)
+		if w.retain {
+			flags = flags | 0x20
+		}
+	}
+	let hasUser = match c.username {
+		.Some(_) => true
+		.None => false
+	}
+	let hasPass = match c.password {
+		.Some(_) => true
+		.None => false
+	}
+	if hasPass && !hasUser && !c.protocol.IsV5() {
+		return .Err(MqttError.Protocol("MQTT 3.1.1 forbids password without username"))
+	}
+	if hasUser {
+		flags = flags | 0x80
+	}
+	if hasPass {
+		flags = flags | 0x40
+	}
+	body.Push(flags as U8)
+	WriteU16(body, c.keepAlive)
+	if c.protocol.IsV5() {
+		try WriteProperties(body, c.properties, .Connect)
+	}
+	try WriteUtf8String(body, c.clientId)
+	if let .Some(w) = c.will {
+		if !IsValidTopicName(w.topic) {
+			return .Err(MqttError.Protocol("will topic is not a valid MQTT topic name"))
+		}
+		if c.protocol.IsV5() {
+			try WriteProperties(body, w.properties, .Will)
+		}
+		try WriteUtf8String(body, w.topic)
+		try WriteBinaryData(body, w.payload)
+	}
+	if let .Some(u) = c.username {
+		try WriteUtf8String(body, u)
+	}
+	if let .Some(p) = c.password {
+		try WriteBinaryData(body, p)
+	}
+	.Ok(0x10 as U8)
+}
+
+fun EncodePublishBody(p: PublishPacket, protocol: ProtocolVersion, body: List[U8]) -> U8 ! MqttError {
+	if !IsValidTopicName(p.topic) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	let qosVal = p.qos.ToU8() as I64
+	if qosVal == 0 && p.dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	if qosVal > 0 && p.packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+	}
+	var flags = qosVal << 1
+	if p.dup {
+		flags = flags | 0x08
+	}
+	if p.retain {
+		flags = flags | 0x01
+	}
+	try WriteUtf8String(body, p.topic)
+	if qosVal > 0 {
+		WriteU16(body, p.packetId)
+	}
+	if protocol.IsV5() {
+		try WriteProperties(body, p.properties, .Publish)
+	}
+	AppendBytes(body, p.payload)
+	.Ok((0x30 | flags) as U8)
+}
+
+fun EncodeSubscribeBody(s: SubscribePacket, protocol: ProtocolVersion, body: List[U8]) -> U8 ! MqttError {
+	if s.packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("SUBSCRIBE requires non-zero packet identifier"))
+	}
+	if s.topics.Len() == 0 {
+		return .Err(MqttError.Protocol("SUBSCRIBE must contain at least one topic filter"))
+	}
+	WriteU16(body, s.packetId)
+	if protocol.IsV5() {
+		try WriteProperties(body, s.properties, .Subscribe)
+	}
+	var i = 0
+	for i < s.topics.Len() {
+		let tf = s.topics[i]
+		if !IsValidTopicFilter(tf.filter) {
+			return .Err(MqttError.Protocol("SUBSCRIBE topic filter is invalid"))
+		}
+		try WriteUtf8String(body, tf.filter)
+		let opts = if protocol.IsV5() {
+			((tf.extraOptions as I64) & 0x3C) | (tf.qos.ToU8() as I64)
+		} else {
+			tf.qos.ToU8() as I64
+		}
+		body.Push(opts as U8)
+		i += 1
+	}
+	.Ok(0x82 as U8)
+}
+
+fun EncodeUnsubscribeBody(u: UnsubscribePacket, protocol: ProtocolVersion, body: List[U8]) -> U8 ! MqttError {
+	if u.packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("UNSUBSCRIBE requires non-zero packet identifier"))
+	}
+	if u.topics.Len() == 0 {
+		return .Err(MqttError.Protocol("UNSUBSCRIBE must contain at least one topic filter"))
+	}
+	WriteU16(body, u.packetId)
+	if protocol.IsV5() {
+		try WriteProperties(body, u.properties, .Unsubscribe)
+	}
+	var i = 0
+	for i < u.topics.Len() {
+		if !IsValidTopicFilter(u.topics[i]) {
+			return .Err(MqttError.Protocol("UNSUBSCRIBE topic filter is invalid"))
+		}
+		try WriteUtf8String(body, u.topics[i])
+		i += 1
+	}
+	.Ok(0xA2 as U8)
+}
+
+fun EncodeControlBody(pkt: Packet, protocol: ProtocolVersion, body: List[U8]) -> U8 ! MqttError {
+	match pkt {
+		.Connect(c) => EncodeConnectBody(c, body)
+		.ConnAck(ca) => {
+			if ca.sessionPresent && ca.returnCode != 0 as U8 {
+				return .Err(MqttError.Protocol("CONNACK sessionPresent must be 0 when return code is non-zero"))
+			}
+			body.Push(if ca.sessionPresent { 1 as U8 } else { 0 as U8 })
+			body.Push(ca.returnCode)
+			if protocol.IsV5() {
+				try WriteProperties(body, ca.properties, .ConnAck)
+			}
+			.Ok(0x20 as U8)
+		}
+		.Publish(p) => EncodePublishBody(p, protocol, body)
+		.PubAck(pa) => {
+			if pa.packetId == 0 as U16 {
+				return .Err(MqttError.Protocol("PUBACK requires non-zero packet identifier"))
+			}
+			WriteU16(body, pa.packetId)
+			if protocol.IsV5() && (pa.reasonCode != 0 as U8 || pa.properties.Len() > 0) {
+				body.Push(pa.reasonCode)
+				if pa.properties.Len() > 0 {
+					try WriteProperties(body, pa.properties, .Ack)
+				}
+			}
+			.Ok(0x40 as U8)
+		}
+		.Subscribe(s) => EncodeSubscribeBody(s, protocol, body)
+		.SubAck(sa) => {
+			if sa.packetId == 0 as U16 {
+				return .Err(MqttError.Protocol("SUBACK requires non-zero packet identifier"))
+			}
+			if sa.returnCodes.Len() == 0 {
+				return .Err(MqttError.Protocol("SUBACK must contain at least one return code"))
+			}
+			WriteU16(body, sa.packetId)
+			if protocol.IsV5() {
+				try WriteProperties(body, sa.properties, .Ack)
+			}
+			AppendBytes(body, sa.returnCodes)
+			.Ok(0x90 as U8)
+		}
+		.Unsubscribe(u) => EncodeUnsubscribeBody(u, protocol, body)
+		.UnsubAck(ua) => {
+			if ua.packetId == 0 as U16 {
+				return .Err(MqttError.Protocol("UNSUBACK requires non-zero packet identifier"))
+			}
+			WriteU16(body, ua.packetId)
+			if protocol.IsV5() {
+				if ua.reasonCodes.Len() == 0 {
+					return .Err(MqttError.Protocol("MQTT 5.0 UNSUBACK must contain at least one reason code"))
+				}
+				try WriteProperties(body, ua.properties, .Ack)
+				AppendBytes(body, ua.reasonCodes)
+			}
+			.Ok(0xB0 as U8)
+		}
+		.PingReq => .Ok(0xC0 as U8)
+		.PingResp => .Ok(0xD0 as U8)
+		.Disconnect(d) => {
+			if protocol.IsV5() && (d.reasonCode != 0 as U8 || d.properties.Len() > 0) {
+				body.Push(d.reasonCode)
+				if d.properties.Len() > 0 {
+					try WriteProperties(body, d.properties, .Disconnect)
+				}
+			}
+			.Ok(0xE0 as U8)
+		}
+	}
+}
+
+/// Encodes an MQTT `Packet` to wire bytes for the given `protocol` version.
+///
+/// For `Packet.Connect`, `pkt.protocol` determines the wire encoding.
+pub fun EncodePacket(pkt: Packet, protocol: ProtocolVersion) -> List[U8] ! MqttError {
+	match pkt {
+		.Publish(p) => {
+			if !protocol.IsV5() || p.properties.Len() == 0 {
+				let qosVal = p.qos.ToU8() as I64
+				let varLen = 2 + p.topic.Len() + (if qosVal > 0 { 2 } else { 0 }) +
+					(if protocol.IsV5() { 1 } else { 0 }) + p.payload.Len()
+				let out = List[U8].WithCapacity(1 + VarIntLen(varLen) + varLen)
+				try EncodePublishInto(p, protocol, out)
+				return .Ok(out)
+			}
+		}
+		.PingReq => return .Ok([0xC0u8, 0u8])
+		.PingResp => return .Ok([0xD0u8, 0u8])
+		_ => {}
+	}
+	let body: List[U8] = List[U8].WithCapacity(EstimatePacketBodyCapacity(pkt))
+	let headerByte = try EncodeControlBody(pkt, protocol, body)
+	let out: List[U8] = List[U8].WithCapacity(1 + VarIntLen(body.Len()) + body.Len())
+	out.Push(headerByte)
+	try WriteVarInt(out, body.Len())
+	out.AppendAll(body)
+	.Ok(out)
+}

@@ -1,0 +1,329 @@
+//! Low-level MQTT wire primitives: Variable Byte Integer codec, big-endian writers,
+//! and single-pass `@NoGC` UTF-8 / topic name / topic filter validators.
+
+/// Maximum value representable by an MQTT Variable Byte Integer (268,435,455).
+pub const MAX_VAR_INT: I64 = 268435455
+
+/// Default maximum packet payload size enforced by `Decoder` (16 MiB).
+const DEFAULT_MAX_PACKET_SIZE: I64 = 16777216
+
+/// Result of decoding an MQTT Variable Byte Integer.
+pub struct VarIntResult {
+	pub value: I64
+	pub bytesRead: I64
+}
+
+/// Encodes `value` (`0..=268435455`) as an MQTT Variable Byte Integer (1..4 bytes).
+pub fun EncodeVarInt(value: I64) -> List[U8] ! MqttError {
+	let out: List[U8] = List[U8].WithCapacity(4)
+	try WriteVarInt(out, value)
+	.Ok(out)
+}
+
+/// Appends an MQTT Variable Byte Integer to `out`.
+@Inline
+fun WriteVarInt(out: List[U8], value: I64) -> Unit ! MqttError {
+	if value < 0 || value > MAX_VAR_INT {
+		return .Err(MqttError.Protocol("variable byte integer out of range: ${value}"))
+	}
+	if value < 128 {
+		out.Push(value as U8)
+		return .Ok(.())
+	}
+	if value < 16384 {
+		out.Push(((value & 127) | 128) as U8)
+		out.Push((value >> 7) as U8)
+		return .Ok(.())
+	}
+	if value < 2097152 {
+		out.Push(((value & 127) | 128) as U8)
+		out.Push((((value >> 7) & 127) | 128) as U8)
+		out.Push((value >> 14) as U8)
+		return .Ok(.())
+	}
+	out.Push(((value & 127) | 128) as U8)
+	out.Push((((value >> 7) & 127) | 128) as U8)
+	out.Push((((value >> 14) & 127) | 128) as U8)
+	out.Push((value >> 21) as U8)
+	.Ok(.())
+}
+
+@Inline
+fun VarIntLen(value: I64) -> I64 {
+	if value < 128 {
+		return 1
+	}
+	if value < 16384 {
+		return 2
+	}
+	if value < 2097152 {
+		return 3
+	}
+	4
+}
+
+/// Decodes an MQTT Variable Byte Integer starting at `offset` directly from `data` slice.
+///
+/// Returns `ErrorKind.Incomplete` if `data` ends before the terminating byte,
+/// or `ErrorKind.Protocol` if the encoding exceeds 4 bytes or is non-minimal.
+@Inline
+pub fun DecodeVarIntSlice(data: Slice[U8], offset: I64) -> VarIntResult ! MqttError {
+	let n = data.Len()
+	if offset < 0 || offset >= n {
+		return .Err(MqttError.Incomplete("truncated variable byte integer"))
+	}
+	let b0 = data[offset] as I64
+	if b0 < 128 {
+		return .Ok(VarIntResult{ value: b0; bytesRead: 1 })
+	}
+	if offset + 1 >= n {
+		return .Err(MqttError.Incomplete("truncated variable byte integer"))
+	}
+	let b1 = data[offset + 1] as I64
+	if b1 == 0 {
+		return .Err(MqttError.Protocol("non-minimal variable byte integer encoding"))
+	}
+	if b1 < 128 {
+		return .Ok(VarIntResult{ value: (b0 & 127) | (b1 << 7); bytesRead: 2 })
+	}
+	if offset + 2 >= n {
+		return .Err(MqttError.Incomplete("truncated variable byte integer"))
+	}
+	let b2 = data[offset + 2] as I64
+	if b2 == 0 {
+		return .Err(MqttError.Protocol("non-minimal variable byte integer encoding"))
+	}
+	if b2 < 128 {
+		return .Ok(VarIntResult{ value: (b0 & 127) | ((b1 & 127) << 7) | (b2 << 14); bytesRead: 3 })
+	}
+	if offset + 3 >= n {
+		return .Err(MqttError.Incomplete("truncated variable byte integer"))
+	}
+	let b3 = data[offset + 3] as I64
+	if b3 == 0 {
+		return .Err(MqttError.Protocol("non-minimal variable byte integer encoding"))
+	}
+	if b3 >= 128 {
+		return .Err(MqttError.Protocol("malformed variable byte integer: exceeds 4 bytes"))
+	}
+	.Ok(VarIntResult{
+		value: (b0 & 127) | ((b1 & 127) << 7) | ((b2 & 127) << 14) | (b3 << 21)
+		bytesRead: 4
+	})
+}
+
+/// Decodes an MQTT Variable Byte Integer starting at `offset` in `data`.
+///
+/// Returns `ErrorKind.Incomplete` if `data` ends before the terminating byte,
+/// or `ErrorKind.Protocol` if the encoding exceeds 4 bytes or is non-minimal.
+@Inline
+pub fun DecodeVarInt(data: List[U8], offset: I64) -> VarIntResult ! MqttError {
+	DecodeVarIntSlice(data.AsSlice(), offset)
+}
+
+@Inline
+fun WriteU16(out: List[U8], v: U16) {
+	let n = v as I64
+	out.Push(((n >> 8) & 255) as U8)
+	out.Push((n & 255) as U8)
+}
+
+@Inline
+fun WriteU32(out: List[U8], v: U32) {
+	let n = v as U64
+	out.Push(((n >> (24 as U64)) & (255 as U64)) as U8)
+	out.Push(((n >> (16 as U64)) & (255 as U64)) as U8)
+	out.Push(((n >> (8 as U64)) & (255 as U64)) as U8)
+	out.Push((n & (255 as U64)) as U8)
+}
+
+@NoGC
+fun Utf8MultiByteStep(raw: Slice[U8], i: I64, n: I64, b0: I64) -> I64 {
+	if b0 >= 0xC2 && b0 <= 0xDF {
+		if i + 1 >= n || ((raw[i + 1] as I64) & 0xC0) != 0x80 {
+			return 0
+		}
+		return 2
+	}
+	if b0 >= 0xE0 && b0 <= 0xEF {
+		if i + 2 >= n {
+			return 0
+		}
+		let b1 = raw[i + 1] as I64
+		let b2 = raw[i + 2] as I64
+		if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+			return 0
+		}
+		if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+			return 0
+		}
+		return 3
+	}
+	if b0 >= 0xF0 && b0 <= 0xF4 {
+		if i + 3 >= n {
+			return 0
+		}
+		let b1 = raw[i + 1] as I64
+		let b2 = raw[i + 2] as I64
+		let b3 = raw[i + 3] as I64
+		if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+			return 0
+		}
+		if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) {
+			return 0
+		}
+		return 4
+	}
+	0
+}
+
+@NoGC
+fun IsValidMqttUtf8From(raw: Slice[U8], start: I64) -> Bool {
+	let n = raw.Len()
+	var i = start
+	for i < n {
+		let b0 = raw[i] as I64
+		if b0 < 0x80 {
+			if b0 == 0 {
+				return false
+			}
+			i += 1
+			continue
+		}
+		let step = Utf8MultiByteStep(raw, i, n, b0)
+		if step == 0 {
+			return false
+		}
+		i += step
+	}
+	true
+}
+
+/// Validates an MQTT UTF-8 byte slice: well-formed UTF-8, no U+0000, no UTF-16 surrogates.
+@NoGC
+@Inline
+fun IsValidMqttUtf8Slice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = raw[i] as I64
+		if b0 >= 0x80 {
+			return IsValidMqttUtf8From(raw, i)
+		}
+		if b0 == 0 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Validates an MQTT UTF-8 encoded string: well-formed UTF-8, no U+0000, no UTF-16 surrogates.
+fun IsValidMqttUtf8(s: String) -> Bool {
+	IsValidMqttUtf8Slice(s.Bytes())
+}
+
+@NoGC
+fun IsValidTopicNameUtf8From(raw: Slice[U8], start: I64) -> Bool {
+	let n = raw.Len()
+	var i = start
+	for i < n {
+		let b0 = raw[i] as I64
+		if b0 < 0x80 {
+			if b0 == 0 || b0 == 43 || b0 == 35 {
+				return false
+			}
+			i += 1
+			continue
+		}
+		let step = Utf8MultiByteStep(raw, i, n, b0)
+		if step == 0 {
+			return false
+		}
+		i += step
+	}
+	true
+}
+
+/// Single-pass `@NoGC` validator for an MQTT PUBLISH topic name slice (non-empty, valid UTF-8,
+/// no U+0000, no surrogates, no `+` or `#` wildcards).
+@NoGC
+@Inline
+fun IsValidTopicNameSlice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b0 = raw[i] as I64
+		if b0 >= 0x80 {
+			return IsValidTopicNameUtf8From(raw, i)
+		}
+		if b0 == 0 || b0 == 43 || b0 == 35 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` if `topic` is a valid MQTT PUBLISH topic name (non-empty, valid UTF-8, no wildcards).
+fun IsValidTopicName(topic: String) -> Bool {
+	IsValidTopicNameSlice(topic.Bytes())
+}
+
+/// Returns `true` if `filter` is a valid MQTT topic filter (`+` and `#` only as whole levels, `#` last).
+fun IsValidTopicFilter(filter: String) -> Bool {
+	let n = filter.Len()
+	if n == 0 || !IsValidMqttUtf8(filter) {
+		return false
+	}
+	var i = 0
+	for i < n {
+		let b = filter.ByteAt(i)
+		if b == b'#' {
+			if i != n - 1 || (i > 0 && filter.ByteAt(i - 1) != b'/') {
+				return false
+			}
+		} else if b == b'+' {
+			let badLeft = i > 0 && filter.ByteAt(i - 1) != b'/'
+			let badRight = i + 1 < n && filter.ByteAt(i + 1) != b'/'
+			if badLeft || badRight {
+				return false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+fun WriteUtf8String(out: List[U8], s: String) -> Unit ! MqttError {
+	let n = s.Len()
+	if n > 65535 {
+		return .Err(MqttError.Protocol("UTF-8 string exceeds 65535 bytes"))
+	}
+	if !IsValidMqttUtf8(s) {
+		return .Err(MqttError.Protocol("invalid MQTT UTF-8 string"))
+	}
+	WriteU16(out, n as U16)
+	out.AppendSlice(s.Bytes())
+	.Ok(.())
+}
+
+fun WriteBinaryData(out: List[U8], data: List[U8]) -> Unit ! MqttError {
+	let n = data.Len()
+	if n > 65535 {
+		return .Err(MqttError.Protocol("binary data exceeds 65535 bytes"))
+	}
+	WriteU16(out, n as U16)
+	out.AppendAll(data)
+	.Ok(.())
+}
+
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	if src.Len() == 0 {
+		return
+	}
+	dst.AppendAll(src)
+}

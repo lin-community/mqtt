@@ -106,32 +106,15 @@ fun MapSocketError(e: smart_socket.SocketError) -> MqttError {
 
 /// Probes an MQTT Variable Byte Integer starting at offset `1` directly on a read-only slice.
 /// Returns `.Ok(.None)` if truncated, `.Ok(.Some(.(value, bytesRead)))` when complete.
+@Inline
 fun ProbeVarIntSlice(slice: Slice[U8]) -> ?struct(I64, I64) ! smart_socket.SocketError {
-	var multiplier: I64 = 1
-	var value: I64 = 0
-	var count: I64 = 0
-	var pos: I64 = 1
-	let n = slice.Len()
-	for true {
-		if pos >= n {
-			return .Ok(.None)
+	match DecodeVarIntSlice(slice, 1) {
+		.Ok(vi) => .Ok(.Some(.(vi.value, vi.bytesRead)))
+		.Err(e) => match e.kind {
+			.Incomplete => .Ok(.None)
+			_ => .Err(smart_socket.SocketError.New(.Protocol, "mqtt: " + e.message))
 		}
-		let b = slice[pos] as I64
-		pos += 1
-		count += 1
-		if count > 1 && b == 0 {
-			return .Err(smart_socket.SocketError.New(.Protocol, "mqtt: non-minimal variable byte integer encoding"))
-		}
-		value += (b & 127) * multiplier
-		if (b & 128) == 0 {
-			return .Ok(.Some(.(value, count)))
-		}
-		if count >= 4 {
-			return .Err(smart_socket.SocketError.New(.Protocol, "mqtt: malformed variable byte integer (> 4 bytes)"))
-		}
-		multiplier *= 128
 	}
-	.Err(smart_socket.SocketError.New(.Protocol, "mqtt: malformed variable byte integer"))
 }
 
 /// Returns a `smart_socket.Protocol[Packet]` decoding MQTT 3.1.1 / 5.0 control packets directly
@@ -221,16 +204,12 @@ pub fun EncodeMqttPublishShared(
 	packetId: U16,
 	protocol: ProtocolVersion,
 ) -> smart_socket.SharedBytes ! MqttError {
-	let pkt = Packet.Publish(PublishPacket{
-		dup: false
-		qos: qos
-		retain: retain
-		topic: topic
-		packetId: packetId
-		payload: payload
-		properties: []
-	})
-	EncodeMqttPacketShared(pkt, protocol)
+	let qosVal = qos.ToU8() as I64
+	let varLen = 2 + topic.Len() + (if qosVal > 0 { 2 } else { 0 }) + (if protocol.IsV5() { 1 } else { 0 }) +
+		payload.Len()
+	var wire = List[U8].WithCapacity(1 + VarIntLen(varLen) + varLen)
+	try EncodePublishFieldsInto(false, qos, retain, topic, packetId, payload.AsSlice(), protocol, wire)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
 }
 
 /// Coalesces multiple MQTT packets into a single immutable `smart_socket.SharedBytes` batch.

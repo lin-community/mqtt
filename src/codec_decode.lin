@@ -1,0 +1,397 @@
+//! Per-packet MQTT 3.1.1 and MQTT 5.0 body decoders with a direct single-pass `PUBLISH` fast path.
+
+fun DecodePublishBody(
+	flags: I64,
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	protocol: ProtocolVersion,
+) -> Packet ! MqttError {
+	let dup = (flags & 0x08) != 0
+	let qosRaw = (flags >> 1) & 0x03
+	let retain = (flags & 0x01) != 0
+	let qos: QoS = if qosRaw == 0 {
+		.AtMostOnce
+	} else if qosRaw == 1 {
+		.AtLeastOnce
+	} else {
+		return .Err(MqttError.Protocol("unsupported or invalid PUBLISH QoS: ${qosRaw}"))
+	}
+	if qosRaw == 0 && dup {
+		return .Err(MqttError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	var pos = start
+	if end - pos < 2 {
+		return .Err(MqttError.Protocol("unexpected end of packet while reading u16"))
+	}
+	let topicLen = ((data[pos] as I64) << 8) | (data[pos + 1] as I64)
+	pos += 2
+	if end - pos < topicLen {
+		return .Err(MqttError.Protocol("truncated UTF-8 string"))
+	}
+	let topicSlice = data[pos..pos + topicLen]
+	if !IsValidTopicNameSlice(topicSlice) {
+		return .Err(MqttError.Protocol("PUBLISH topic is not a valid MQTT topic name"))
+	}
+	let topic = String.FromBytes(topicSlice)
+	pos += topicLen
+
+	var packetId: U16 = 0 as U16
+	if qosRaw > 0 {
+		if end - pos < 2 {
+			return .Err(MqttError.Protocol("unexpected end of packet while reading u16"))
+		}
+		packetId = (((data[pos] as I64) << 8) | (data[pos + 1] as I64)) as U16
+		if packetId == 0 as U16 {
+			return .Err(MqttError.Protocol("PUBLISH packet identifier must be non-zero"))
+		}
+		pos += 2
+	}
+
+	let props: List[Property] = if protocol.IsV5() {
+		if pos >= end {
+			return .Err(MqttError.Protocol("truncated variable byte integer in packet"))
+		}
+		if data[pos] == 0u8 {
+			pos += 1
+			[]
+		} else {
+			var r = Reader.New(data, pos, end)
+			let decodedProps = try ReadPropertiesFrom(var r, .Publish)
+			pos = r.pos
+			decodedProps
+		}
+	} else {
+		[]
+	}
+
+	let payloadLen = end - pos
+	let payload: List[U8] = List[U8].WithCapacity(payloadLen)
+	if payloadLen > 0 {
+		payload.AppendSlice(data[pos..end])
+	}
+	.Ok(.Publish(PublishPacket{
+		dup: dup
+		qos: qos
+		retain: retain
+		topic: topic
+		packetId: packetId
+		payload: payload
+		properties: props
+	}))
+}
+
+fun DecodeConnectWill(
+	var r: Reader,
+	ver: ProtocolVersion,
+	willQosRaw: I64,
+	willRetain: Bool,
+) -> WillMessage ! MqttError {
+	let willQos = match QoS.FromU8(willQosRaw as U8) {
+		.Some(q) => q
+		.None => return .Err(MqttError.Protocol("unsupported will QoS: ${willQosRaw}"))
+	}
+	let willProps: List[Property] = if ver.IsV5() {
+		try ReadPropertiesFrom(var r, .Will)
+	} else {
+		[]
+	}
+	let willTopic = try r.ReadUtf8String()
+	if !IsValidTopicName(willTopic) {
+		return .Err(MqttError.Protocol("will topic is not a valid MQTT topic name"))
+	}
+	let willPayload = try r.ReadBinaryData()
+	.Ok(WillMessage{
+		topic: willTopic
+		payload: willPayload
+		qos: willQos
+		retain: willRetain
+		properties: willProps
+	})
+}
+
+fun DecodeConnectBody(flags: I64, var r: Reader) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("CONNECT fixed header flags must be 0"))
+	}
+	let protoName = try r.ReadUtf8String()
+	if protoName != "MQTT" {
+		return .Err(MqttError.Protocol("unsupported protocol name: " + protoName))
+	}
+	let levelByte = try r.ReadU8()
+	let ver = match ProtocolVersion.FromLevel(levelByte) {
+		.Some(v) => v
+		.None => return .Err(MqttError.Protocol("unsupported protocol level: ${levelByte as I64}"))
+	}
+	let connectFlags = try r.ReadU8() as I64
+	if (connectFlags & 0x01) != 0 {
+		return .Err(MqttError.Protocol("CONNECT reserved flag bit 0 must be 0"))
+	}
+	let cleanSession = (connectFlags & 0x02) != 0
+	let willFlag = (connectFlags & 0x04) != 0
+	let willQosRaw = (connectFlags >> 3) & 0x03
+	let willRetain = (connectFlags & 0x20) != 0
+	let passFlag = (connectFlags & 0x40) != 0
+	let userFlag = (connectFlags & 0x80) != 0
+
+	if !willFlag && (willQosRaw != 0 || willRetain) {
+		return .Err(MqttError.Protocol("CONNECT will QoS and retain must be 0 when will flag is 0"))
+	}
+	if passFlag && !userFlag && !ver.IsV5() {
+		return .Err(MqttError.Protocol("MQTT 3.1.1 CONNECT forbids password flag without username flag"))
+	}
+	let keepAlive = try r.ReadU16()
+	let props: List[Property] = if ver.IsV5() {
+		try ReadPropertiesFrom(var r, .Connect)
+	} else {
+		[]
+	}
+	let clientId = try r.ReadUtf8String()
+	let will: ?WillMessage = if willFlag {
+		.Some(try DecodeConnectWill(var r, ver, willQosRaw, willRetain))
+	} else {
+		.None
+	}
+	let username: ?String = if userFlag {
+		.Some(try r.ReadUtf8String())
+	} else {
+		.None
+	}
+	let password: ?List[U8] = if passFlag {
+		.Some(try r.ReadBinaryData())
+	} else {
+		.None
+	}
+	if r.Remaining() != 0 {
+		return .Err(MqttError.Protocol("trailing bytes in CONNECT packet"))
+	}
+	.Ok(.Connect(ConnectPacket{
+		protocol: ver
+		clientId: clientId
+		cleanSession: cleanSession
+		keepAlive: keepAlive
+		username: username
+		password: password
+		will: will
+		properties: props
+	}))
+}
+
+fun DecodeConnAckBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("CONNACK fixed header flags must be 0"))
+	}
+	let ackFlags = try r.ReadU8() as I64
+	if (ackFlags & 0xFE) != 0 {
+		return .Err(MqttError.Protocol("CONNACK reserved acknowledge flags must be 0"))
+	}
+	let returnCode = try r.ReadU8()
+	let sessionPresent = (ackFlags & 0x01) != 0
+	if sessionPresent && returnCode != 0 as U8 {
+		return .Err(MqttError.Protocol("CONNACK sessionPresent must be 0 when return code is non-zero"))
+	}
+	let props: List[Property] = if protocol.IsV5() {
+		try ReadPropertiesFrom(var r, .ConnAck)
+	} else {
+		[]
+	}
+	if r.Remaining() != 0 {
+		return .Err(MqttError.Protocol("trailing bytes in CONNACK packet"))
+	}
+	.Ok(.ConnAck(ConnAckPacket{
+		sessionPresent: sessionPresent
+		returnCode: returnCode
+		properties: props
+	}))
+}
+
+fun DecodePubAckBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("PUBACK fixed header flags must be 0"))
+	}
+	let packetId = try r.ReadU16()
+	if packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("PUBACK packet identifier must be non-zero"))
+	}
+	var reasonCode: U8 = 0 as U8
+	var props: List[Property] = []
+	if protocol.IsV5() {
+		if r.Remaining() >= 1 {
+			reasonCode = try r.ReadU8()
+		}
+		if r.Remaining() >= 1 {
+			props = try ReadPropertiesFrom(var r, .Ack)
+		}
+	}
+	if r.Remaining() != 0 {
+		return .Err(MqttError.Protocol("trailing bytes in PUBACK packet"))
+	}
+	.Ok(.PubAck(PubAckPacket{ packetId: packetId; reasonCode: reasonCode; properties: props }))
+}
+
+fun DecodeSubscribeBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0x02 {
+		return .Err(MqttError.Protocol("SUBSCRIBE fixed header flags must be 0x02"))
+	}
+	let packetId = try r.ReadU16()
+	if packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("SUBSCRIBE packet identifier must be non-zero"))
+	}
+	let props: List[Property] = if protocol.IsV5() {
+		try ReadPropertiesFrom(var r, .Subscribe)
+	} else {
+		[]
+	}
+	let topics: List[TopicFilter] = []
+	let reservedMask = if protocol.IsV5() { 0xC0 } else { 0xFC }
+	for r.Remaining() > 0 {
+		let filter = try r.ReadUtf8String()
+		if !IsValidTopicFilter(filter) {
+			return .Err(MqttError.Protocol("SUBSCRIBE topic filter is invalid"))
+		}
+		let optByte = try r.ReadU8() as I64
+		if (optByte & reservedMask) != 0 {
+			return .Err(MqttError.Protocol("SUBSCRIBE reserved option bits must be 0"))
+		}
+		let qos = match QoS.FromU8((optByte & 0x03) as U8) {
+			.Some(q) => q
+			.None => return .Err(MqttError.Protocol("unsupported SUBSCRIBE QoS: ${optByte & 0x03}"))
+		}
+		topics.Push(TopicFilter{ filter: filter; qos: qos; extraOptions: (optByte & 0x3C) as U8 })
+	}
+	if topics.Len() == 0 {
+		return .Err(MqttError.Protocol("SUBSCRIBE payload must contain at least one topic filter"))
+	}
+	.Ok(.Subscribe(SubscribePacket{ packetId: packetId; topics: topics; properties: props }))
+}
+
+fun DecodeSubAckBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("SUBACK fixed header flags must be 0"))
+	}
+	let packetId = try r.ReadU16()
+	if packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("SUBACK packet identifier must be non-zero"))
+	}
+	let props: List[Property] = if protocol.IsV5() {
+		try ReadPropertiesFrom(var r, .Ack)
+	} else {
+		[]
+	}
+	let codes = r.ReadRestBytes()
+	if codes.Len() == 0 {
+		return .Err(MqttError.Protocol("SUBACK payload must contain at least one return code"))
+	}
+	.Ok(.SubAck(SubAckPacket{ packetId: packetId; returnCodes: codes; properties: props }))
+}
+
+fun DecodeUnsubscribeBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0x02 {
+		return .Err(MqttError.Protocol("UNSUBSCRIBE fixed header flags must be 0x02"))
+	}
+	let packetId = try r.ReadU16()
+	if packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("UNSUBSCRIBE packet identifier must be non-zero"))
+	}
+	let props: List[Property] = if protocol.IsV5() {
+		try ReadPropertiesFrom(var r, .Unsubscribe)
+	} else {
+		[]
+	}
+	let topics: List[String] = []
+	for r.Remaining() > 0 {
+		let topic = try r.ReadUtf8String()
+		if !IsValidTopicFilter(topic) {
+			return .Err(MqttError.Protocol("UNSUBSCRIBE topic filter is invalid"))
+		}
+		topics.Push(topic)
+	}
+	if topics.Len() == 0 {
+		return .Err(MqttError.Protocol("UNSUBSCRIBE payload must contain at least one topic filter"))
+	}
+	.Ok(.Unsubscribe(UnsubscribePacket{ packetId: packetId; topics: topics; properties: props }))
+}
+
+fun DecodeUnsubAckBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("UNSUBACK fixed header flags must be 0"))
+	}
+	let packetId = try r.ReadU16()
+	if packetId == 0 as U16 {
+		return .Err(MqttError.Protocol("UNSUBACK packet identifier must be non-zero"))
+	}
+	if protocol.IsV5() {
+		let props = try ReadPropertiesFrom(var r, .Ack)
+		let codes = r.ReadRestBytes()
+		if codes.Len() == 0 {
+			return .Err(MqttError.Protocol("MQTT 5.0 UNSUBACK must contain at least one reason code"))
+		}
+		return .Ok(.UnsubAck(UnsubAckPacket{ packetId: packetId; reasonCodes: codes; properties: props }))
+	}
+	if r.Remaining() != 0 {
+		return .Err(MqttError.Protocol("MQTT 3.1.1 UNSUBACK must have remaining length 2"))
+	}
+	.Ok(.UnsubAck(UnsubAckPacket{ packetId: packetId; reasonCodes: []; properties: [] }))
+}
+
+fun DecodeDisconnectBody(flags: I64, var r: Reader, protocol: ProtocolVersion) -> Packet ! MqttError {
+	if flags != 0 {
+		return .Err(MqttError.Protocol("DISCONNECT fixed header flags must be 0"))
+	}
+	var reasonCode: U8 = 0 as U8
+	var props: List[Property] = []
+	if protocol.IsV5() {
+		if r.Remaining() >= 1 {
+			reasonCode = try r.ReadU8()
+		}
+		if r.Remaining() >= 1 {
+			props = try ReadPropertiesFrom(var r, .Disconnect)
+		}
+	}
+	if r.Remaining() != 0 {
+		return .Err(MqttError.Protocol("trailing bytes in DISCONNECT packet"))
+	}
+	.Ok(.Disconnect(DisconnectPacket{ reasonCode: reasonCode; properties: props }))
+}
+
+fun DecodePacketBody(
+	headerByte: U8,
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	protocol: ProtocolVersion,
+) -> Packet ! MqttError {
+	let typeCode = ((headerByte as I64) >> 4) & 0x0F
+	let flags = (headerByte as I64) & 0x0F
+	if typeCode == 3 {
+		return DecodePublishBody(flags, data, start, end, protocol)
+	}
+	let pktType = match PacketType.FromU8(typeCode as U8) {
+		.Some(t) => t
+		.None => return .Err(MqttError.Protocol("unsupported or invalid MQTT packet type: ${typeCode}"))
+	}
+	var r = Reader.New(data, start, end)
+	match pktType {
+		.Connect => DecodeConnectBody(flags, var r)
+		.ConnAck => DecodeConnAckBody(flags, var r, protocol)
+		.Publish => DecodePublishBody(flags, data, start, end, protocol)
+		.PubAck => DecodePubAckBody(flags, var r, protocol)
+		.Subscribe => DecodeSubscribeBody(flags, var r, protocol)
+		.SubAck => DecodeSubAckBody(flags, var r, protocol)
+		.Unsubscribe => DecodeUnsubscribeBody(flags, var r, protocol)
+		.UnsubAck => DecodeUnsubAckBody(flags, var r, protocol)
+		.PingReq => {
+			if flags != 0 || r.Remaining() != 0 {
+				return .Err(MqttError.Protocol("PINGREQ must have flags 0 and remaining length 0"))
+			}
+			.Ok(.PingReq)
+		}
+		.PingResp => {
+			if flags != 0 || r.Remaining() != 0 {
+				return .Err(MqttError.Protocol("PINGRESP must have flags 0 and remaining length 0"))
+			}
+			.Ok(.PingResp)
+		}
+		.Disconnect => DecodeDisconnectBody(flags, var r, protocol)
+	}
+}

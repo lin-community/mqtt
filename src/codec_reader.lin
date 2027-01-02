@@ -1,0 +1,99 @@
+//! Internal bounded zero-copy byte reader over a `Slice[U8]` for MQTT packet decoding.
+
+/// Internal bounded zero-copy cursor over a `Slice[U8]`.
+struct Reader {
+	data: Slice[U8]
+	pos: I64
+	end: I64
+}
+
+def Reader {
+	fun New(data: Slice[U8], start: I64, end: I64) -> Reader {
+		Reader{ data: data; pos: start; end: end }
+	}
+
+	fun Remaining(self) -> I64 {
+		self.end - self.pos
+	}
+
+	fun ReadU8(var self) -> U8 ! MqttError {
+		if self.pos >= self.end {
+			return .Err(MqttError.Protocol("unexpected end of packet"))
+		}
+		let b = self.data[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	fun ReadU16(var self) -> U16 ! MqttError {
+		if self.pos + 2 > self.end {
+			return .Err(MqttError.Protocol("unexpected end of packet while reading u16"))
+		}
+		let hi = self.data[self.pos] as I64
+		let lo = self.data[self.pos + 1] as I64
+		self.pos += 2
+		.Ok(((hi << 8) | lo) as U16)
+	}
+
+	fun ReadU32(var self) -> U32 ! MqttError {
+		if self.pos + 4 > self.end {
+			return .Err(MqttError.Protocol("unexpected end of packet while reading u32"))
+		}
+		let b0 = self.data[self.pos] as U64
+		let b1 = self.data[self.pos + 1] as U64
+		let b2 = self.data[self.pos + 2] as U64
+		let b3 = self.data[self.pos + 3] as U64
+		self.pos += 4
+		.Ok(((b0 << (24 as U64)) | (b1 << (16 as U64)) | (b2 << (8 as U64)) | b3) as U32)
+	}
+
+	fun ReadVarInt(var self) -> I64 ! MqttError {
+		match DecodeVarIntSlice(self.data[self.pos..self.end], 0) {
+			.Ok(vi) => {
+				self.pos += vi.bytesRead
+				.Ok(vi.value)
+			}
+			.Err(e) => match e.kind {
+				.Incomplete => .Err(MqttError.Protocol("truncated variable byte integer in packet"))
+				_ => .Err(e)
+			}
+		}
+	}
+
+	fun ReadUtf8String(var self) -> String ! MqttError {
+		let len = try self.ReadU16() as I64
+		if self.pos + len > self.end {
+			return .Err(MqttError.Protocol("truncated UTF-8 string"))
+		}
+		let sl = self.data[self.pos..self.pos + len]
+		if !IsValidMqttUtf8Slice(sl) {
+			return .Err(MqttError.Protocol("invalid MQTT UTF-8 string"))
+		}
+		let s = String.FromBytes(sl)
+		self.pos += len
+		.Ok(s)
+	}
+
+	fun ReadBinaryData(var self) -> List[U8] ! MqttError {
+		let len = try self.ReadU16() as I64
+		if self.pos + len > self.end {
+			return .Err(MqttError.Protocol("truncated binary data"))
+		}
+		let out: List[U8] = List[U8].WithCapacity(len)
+		if len > 0 {
+			out.AppendSlice(self.data[self.pos..self.pos + len])
+		}
+		self.pos += len
+		.Ok(out)
+	}
+
+	fun ReadRestBytes(var self) -> List[U8] {
+		let remaining = self.end - self.pos
+		let out: List[U8] = List[U8].WithCapacity(remaining)
+		if remaining > 0 {
+			out.AppendSlice(self.data[self.pos..self.end])
+		}
+		self.pos = self.end
+		out
+	}
+}

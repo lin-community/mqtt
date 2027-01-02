@@ -1,0 +1,178 @@
+//! High-level MQTT client operations: publish, subscribe, unsubscribe, ping, and message receive loop.
+
+@file:When(BuildTarget.HAS_NET)
+
+def Client {
+	/// Publishes a binary payload to `topic` at `qos` (QoS 0 or QoS 1).
+	///
+	/// For QoS 1, waits for the matching `PUBACK` from the broker (queueing any interleaved packets).
+	pub fun Publish(var self, topic: String, payload: List[U8], qos: QoS, retain: Bool) -> Unit ! MqttError {
+		self.PublishWithProperties(topic, payload, qos, retain, [])
+	}
+
+	/// Publishes a UTF-8 string payload to `topic` at `qos` (QoS 0 or QoS 1).
+	pub fun PublishString(var self, topic: String, payload: String, qos: QoS, retain: Bool) -> Unit ! MqttError {
+		self.PublishWithProperties(topic, StringToBytes(payload), qos, retain, [])
+	}
+
+	fun AwaitPubAck(var self, pktId: U16) -> Unit ! MqttError {
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.PubAck(pa) => {
+					if pa.packetId != pktId {
+						self.EnqueuePending(.PubAck(pa))
+						continue
+					}
+					if self.protocol.IsV5() && pa.reasonCode as I64 >= 0x80 {
+						return .Err(MqttError.New(
+							.Protocol,
+							pa.reasonCode,
+							"PUBACK rejected with reason code ${pa.reasonCode as I64}",
+						))
+					}
+					return .Ok(.())
+				}
+				other => self.EnqueuePending(other)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Publishes a binary payload to `topic` with MQTT 5.0 properties.
+	pub fun PublishWithProperties(
+		var self,
+		topic: String,
+		payload: List[U8],
+		qos: QoS,
+		retain: Bool,
+		properties: List[Property],
+	) -> Unit ! MqttError {
+		let pktId: U16 = match qos {
+			.AtMostOnce => 0 as U16
+			.AtLeastOnce => self.NextPacketId()
+		}
+		let pubPkt = PublishPacket{
+			dup: false
+			qos: qos
+			retain: retain
+			topic: topic
+			packetId: pktId
+			payload: payload
+			properties: properties
+		}
+		if (!self.protocol.IsV5() || properties.Len() == 0) && payload.Len() >= 256 {
+			if self.closed {
+				return .Err(MqttError.Closed("connection is closed"))
+			}
+			self.writeBuf.Clear()
+			try EncodePublishHeaderInto(pubPkt, self.protocol, self.writeBuf)
+			match self.transport.WritePair(self.writeBuf.AsSlice(), payload.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MqttError.Io(e.ToString()))
+			}
+		} else {
+			try self.SendPacket(.Publish(pubPkt))
+		}
+		match qos {
+			.AtMostOnce => .Ok(.())
+			.AtLeastOnce => self.AwaitPubAck(pktId)
+		}
+	}
+
+	/// Subscribes to a single `topicFilter` at `qos` and returns the broker's granted return/reason code.
+	pub fun Subscribe(var self, topicFilter: String, qos: QoS) -> U8 ! MqttError {
+		let codes = try self.SubscribeMany([TopicFilter.New(topicFilter, qos)])
+		if codes.Len() == 0 {
+			return .Err(MqttError.Protocol("empty SUBACK return codes"))
+		}
+		.Ok(codes[0])
+	}
+
+	/// Subscribes to multiple topic filters and returns the broker's return/reason codes from `SUBACK`.
+	pub fun SubscribeMany(var self, topics: List[TopicFilter]) -> List[U8] ! MqttError {
+		if topics.Len() == 0 {
+			return .Err(MqttError.InvalidArgument("topics must not be empty"))
+		}
+		let pktId = self.NextPacketId()
+		try self.SendPacket(.Subscribe(SubscribePacket{ packetId: pktId; topics: topics; properties: [] }))
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.SubAck(sa) => {
+					if sa.packetId == pktId {
+						return .Ok(sa.returnCodes)
+					}
+					self.EnqueuePending(.SubAck(sa))
+				}
+				other => self.EnqueuePending(other)
+			}
+		}
+		.Err(MqttError.Incomplete("unexpected EOF waiting for SUBACK"))
+	}
+
+	/// Unsubscribes from a single `topicFilter` and waits for `UNSUBACK`.
+	pub fun Unsubscribe(var self, topicFilter: String) -> Unit ! MqttError {
+		self.UnsubscribeMany([topicFilter])
+	}
+
+	/// Unsubscribes from multiple topic filters and waits for `UNSUBACK`.
+	pub fun UnsubscribeMany(var self, topicFilters: List[String]) -> Unit ! MqttError {
+		if topicFilters.Len() == 0 {
+			return .Err(MqttError.InvalidArgument("topicFilters must not be empty"))
+		}
+		let pktId = self.NextPacketId()
+		try self.SendPacket(.Unsubscribe(UnsubscribePacket{ packetId: pktId; topics: topicFilters; properties: [] }))
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.UnsubAck(ua) => {
+					if ua.packetId == pktId {
+						return .Ok(.())
+					}
+					self.EnqueuePending(.UnsubAck(ua))
+				}
+				other => self.EnqueuePending(other)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Sends a `PINGREQ` packet and waits for the broker's `PINGRESP`.
+	pub fun Ping(var self) -> Unit ! MqttError {
+		try self.SendPacket(.PingReq)
+		for true {
+			let incoming = try self.ReadRawPacket()
+			match incoming {
+				.PingResp => return .Ok(.())
+				other => self.EnqueuePending(other)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Waits for and returns the next incoming `PublishPacket`.
+	///
+	/// Automatically sends `PUBACK` for incoming QoS 1 messages. Ignores `PINGRESP` frames
+	/// and returns an error if the broker sends `DISCONNECT`.
+	pub fun NextMessage(var self) -> PublishPacket ! MqttError {
+		for true {
+			let pkt = try self.ReadPacket()
+			match pkt {
+				.Publish(p) => {
+					if p.qos.ToU8() == 1 as U8 {
+						try self.SendPacket(.PubAck(PubAckPacket{ packetId: p.packetId; reasonCode: 0 as U8; properties: [] }))
+					}
+					return .Ok(p)
+				}
+				.PingResp => continue
+				.Disconnect(d) => {
+					self.Close()
+					return .Err(MqttError.New(.Closed, d.reasonCode, "broker sent DISCONNECT"))
+				}
+				_ => continue
+			}
+		}
+		.Err(MqttError.Incomplete("unexpected EOF waiting for PUBLISH"))
+	}
+}
